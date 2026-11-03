@@ -8,6 +8,11 @@
 # ... then, per folder, the files the robot uses
 !/.gitignore
 
+# the deployment README GitHub shows on the front page (.github/README.md wins over the root README.md, which is the research project's)
+!/.github/
+/.github/*
+!/.github/README.md
+
 !/pingpong/
 /pingpong/*
 !/pingpong/__init__.py
