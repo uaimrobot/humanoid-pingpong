@@ -1,0 +1,11 @@
+# Conda environment for natnet_relay.py + run_perception.py on the Unitree G1 (Jetson, aarch64, Ubuntu 20.04, ROS 2 Foxy).
+#   conda env create -f scripts/deploy/g1_perception_env.yml && conda activate pingpong_perception
+# The two programs import only numpy and PyYAML (+ the standard library). ROS 2 is NOT installed here: for --publish-data, source
+# /opt/ros/foxy/setup.bash after activating; Foxy's rclpy is built for Python 3.8, hence python=3.8 exactly.
+name: pingpong_perception
+channels:
+  - conda-forge
+dependencies:
+  - python=3.8
+  - numpy=1.24   # the last numpy for Python 3.8; the tests ran on 1.24.4
+  - pyyaml

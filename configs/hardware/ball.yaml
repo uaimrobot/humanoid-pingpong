@@ -1,0 +1,22 @@
+# Table tennis ball and how it flies and bounces. SI units. Read by the ball simulator, the planner and the estimator
+# (pingpong/ball/ball_physics.py); the MuJoCo scene also reads the table. No asset rebuild is needed for this file,
+# but the planner tables in data/planner_tables/ were computed with it: rebuild them after a change
+# (scripts/planner/build_planner_tables.sh).
+
+ball:
+  diameter: 0.040           # m, ITTF 40 mm
+  mass: 0.0027              # kg, ITTF 2.7 g
+  drag_coeff: 0.47          # flight-path data 0.51 +/- 0.02; PACE (arXiv 2509.21690) uses 0.43
+  magnus_coeff: 1.0         # C_M in F = 0.5 rho A r C_M (w x v). status: estimate, calibrate on real trajectories
+air_density: 1.20           # kg/m^3
+gravity: 9.81
+
+paddle_surface:             # the blade's size comes from robot_parts.yaml
+  restitution: 0.85         # status: estimate (drop test on the real paddle)
+  friction: 0.6             # status: estimate (pips-out rubber; inverted rubber grips more)
+  rim_segments: 32
+  rim_restitution: 0.5      # wooden edge. status: estimate
+  rim_friction: 0.3
+
+robot_body: {restitution: 0.6, friction: 0.4}   # robot shell. status: estimate
+floor: {restitution: 0.8, friction: 0.4}

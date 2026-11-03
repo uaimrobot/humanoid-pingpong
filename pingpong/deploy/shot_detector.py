@@ -1,0 +1,185 @@
+"""Which mocap samples are an incoming ball, and when a shot starts and ends. The simulator knows the opponent's hit; a robot sees
+only unlabeled markers, so this decides from the samples alone. Table frame (x toward the opponent, z up), seconds on the
+control computer's clock.
+
+Per mocap frame call `update(t_capture, candidates)` with the frame's unlabeled marker positions (n, 3) (the pelvis rigid body's
+markers are already labeled and not among them). It returns events:
+    ("start", t_origin, [(t, pos), ...])   a shot began; the samples seen since its first (the origin is the first one's time)
+    ("sample", t, pos)                     the next sample of the tracked ball
+    ("end", reason, t)                     the shot is over: "turned" (the ball leaves toward the opponent: our hit), "lost" (no
+                                           marker near the predicted position for max_gap s), "floor", "behind" (past the robot),
+                                           "timeout", "stalled"
+
+Rules (thresholds are the simulator's launch statistics: balls leave at x 3.35-3.75 m with x speed -2.4 to -15.6 m/s):
+  * every marker beyond `start_x` inside the play volume starts a candidate path (up to `max_paths`); a path that stops moving
+    (a stand, a table marker) or loses its marker is dropped; one becomes a shot after `confirm` samples whose mean x velocity is
+    below -`min_speed` (a ball coming at the robot) along a straight line (every sample within `line_tol` of the fit), starting at
+    its first sample.
+  * the tracked ball is the marker nearest the position extrapolated at the last velocity, within `gate` m + `gate_speed` x speed
+    x dt; other markers (reflections, a hand, the table markers if left on) are ignored while a ball is tracked.
+  * after a shot ends no new one starts for `cooldown` s, and a ball leaving toward the opponent never starts one.
+  * weak candidates (`update(t, P, weak)`: a stickered ball seen with fewer stickers than a sample needs, its centre 1-2 cm off)
+    may extend a path and the tracked ball - bridging the frames a thin camera coverage loses - but a path needs `min_strong`
+    good samples to become a shot, its straight-line check allows them `weak_tol`, and "turned" looks at the good samples only;
+    events carry the flag: ("sample", t, pos, weak), ("start", t_origin, pts, weak flags).
+  * "turned": the x velocity fitted to the samples of the last `turn_window` s (at least 4) above `turn_speed`, and the ball `turn_dist`
+    back from its nearest point to the robot. (Until 2026-11-02 the velocity of the last 3 samples: with the lab's ~6 mm ball noise
+    that is +-0.5 m/s, and slow balls rising after the bounce were taken as hit - which also stops the plans.)
+"""
+
+from __future__ import annotations
+
+import numpy as np
+
+
+class ShotDetector:
+    def __init__(self, start_x=2.0, min_speed=1.5, confirm=4, gate=0.06, gate_speed=1.5, max_gap=0.10, cooldown=0.8, timeout=2.5,
+                 turn_speed=1.0, max_paths=8, line_tol=0.006, median_frac=0.5, stall_speed=0.3, stall_n=8, floor_z=0.05, behind_x=-0.6, volume=((-0.6, 4.5), (-1.6, 1.6), (0.0, 2.6)),
+                 pending_miss=1, turn_window=0.05, turn_dist=0.03, stall_spread=0.02, weak_tol=0.03, min_strong=2):
+        self.start_x, self.min_speed, self.confirm = start_x, min_speed, confirm
+        self.gate, self.gate_speed, self.max_gap = gate, gate_speed, max_gap
+        self.cooldown, self.timeout, self.turn_speed, self.max_paths = cooldown, timeout, turn_speed, max_paths
+        self.line_tol, self.median_frac, self.stall_speed, self.stall_n = line_tol, median_frac, stall_speed, stall_n
+        self.floor_z, self.behind_x, self.volume = floor_z, behind_x, np.asarray(volume, float)
+        self.pending_miss = pending_miss  # frames in a row a candidate path may go without its marker before it is dropped
+        self.turn_window, self.turn_dist, self.stall_spread = turn_window, turn_dist, stall_spread
+        self.weak_tol, self.min_strong = weak_tol, min_strong
+        self.reset()
+
+    def reset(self):
+        self.shot = False
+        self.track = []  # [(t, pos)] of the tracked ball (during a shot)
+        self.track_weak = []  # ... and whether each was a weak candidate
+        self.pending = []  # before a shot: candidate paths [{"pts": [(t, pos)], "miss": n}] (a ball, a hand, a static marker, ...)
+        self.t_origin = None
+        self.quiet_until = -np.inf
+        self.last_seen = -np.inf
+
+    # ---- helpers ----------------------------------------------------------------------------------------------------------
+    def _inside(self, P):
+        lo, hi = self.volume[:, 0], self.volume[:, 1]
+        return np.all((P >= lo) & (P <= hi), axis=1)
+
+    @staticmethod
+    def _vel(tr, k=3):
+        tr = tr[-k:]
+        if len(tr) < 2:
+            return None
+        dt = tr[-1][0] - tr[0][0]
+        return (tr[-1][1] - tr[0][1]) / dt if dt > 1e-6 else None
+
+    def _turned(self, t):
+        """The ball leaves toward the opponent: its x velocity over the last turn_window s (a line fit) above turn_speed, and it is
+        turn_dist back from its nearest point to the robot."""
+        rec = [(tt, p[0]) for (tt, p), w in zip(self.track, self.track_weak) if not w and tt >= t - self.turn_window - 1e-9]
+        if len(rec) < 4:
+            return False
+        ts, xs = np.array(rec).T
+        vx = np.polyfit(ts - ts[-1], xs, 1)[0]
+        return vx > self.turn_speed and xs[-1] - min(p[0] for _, p in self.track) > self.turn_dist
+
+    def _velocity(self, k=3):
+        return self._vel(self.track, k)
+
+    def _nearest_to(self, tr, t, P, free=None):
+        """Index of the marker (among free rows of P) nearest to the position `tr` (a list of (t, pos)) extrapolates to at t,
+        within the gate, else None."""
+        if len(P) == 0:
+            return None
+        v = self._vel(tr)
+        t1, p1 = tr[-1]
+        dt = t - t1
+        pred = p1 + (v * dt if v is not None else 0.0)
+        gate = self.gate + (self.gate_speed * np.linalg.norm(v) * dt if v is not None else 0.0)
+        if v is None:  # no velocity yet (a path's first pair): the largest step a ball of the launch speeds can make
+            gate = max(gate, 15.0 * dt + self.gate)
+        d = np.linalg.norm(P - pred, axis=1)
+        if free is not None:
+            d = np.where(free, d, np.inf)
+        i = int(np.argmin(d))
+        return i if d[i] <= gate else None
+
+    # ---- the update -------------------------------------------------------------------------------------------------------
+    def update(self, t, candidates, weak=None):
+        P = np.asarray(candidates, float).reshape(-1, 3)
+        W = np.zeros(len(P), bool) if weak is None else np.asarray(weak, bool).reshape(-1)
+        if len(P):
+            ins = self._inside(P)
+            P, W = P[ins], W[ins]
+        ev = []
+        if self.shot:
+            if t - self.last_seen > self.max_gap:  # no marker near the ball for too long (also when whole frames are missing)
+                return [self._end("lost", t)]
+            i = self._nearest_to(self.track, t, P)
+            if i is not None:
+                p = P[i]
+                self.track.append((t, p))
+                self.track_weak.append(bool(W[i]))
+                self.last_seen = t
+                ev.append(("sample", t, p, bool(W[i])))
+                if len(self.track) > self.confirm + 2 and self._turned(t):
+                    return ev + [self._end("turned", t)]
+                if p[2] < self.floor_z:
+                    return ev + [self._end("floor", t)]
+                if len(self.track) >= self.stall_n and np.linalg.norm(self._vel(self.track, self.stall_n)) < self.stall_speed:
+                    W = np.array([q[1] for q in self.track[-self.stall_n:]])
+                    if np.linalg.norm(W - W.mean(0), axis=1).max() < self.stall_spread:  # (a ball turned by a hit has no net velocity
+                        return ev + [self._end("stalled", t)]  # for a moment either, but its samples spread out)
+                    # a ball does not hang in the air: this is a static marker
+                if p[0] < self.behind_x:
+                    return ev + [self._end("behind", t)]
+            if t - self.t_origin > self.timeout:
+                return ev + [self._end("timeout", t)]
+            return ev
+        if t < self.quiet_until:
+            self.pending = []
+            return ev
+        # before a shot: extend every candidate path with its nearest free marker, start new ones from the markers left over
+        free = np.ones(len(P), bool)
+        alive = []
+        for path in self.pending:
+            i = self._nearest_to(path["pts"], t, P, free)
+            if i is not None:
+                path["pts"].append((t, P[i]))
+                path["weak"].append(bool(W[i]))
+                path["miss"] = 0
+                free[i] = False
+            else:
+                path["miss"] += 1
+            if path["miss"] <= self.pending_miss:
+                alive.append(path)
+        for i in np.where(free & (P[:, 0] > self.start_x))[0] if len(P) else []:
+            if len(alive) < self.max_paths:
+                alive.append({"pts": [(t, P[i])], "weak": [bool(W[i])], "miss": 0})
+        self.pending = alive
+        for path in list(alive):
+            pts = path["pts"]
+            if len(pts) < self.confirm:
+                continue
+            ts = np.array([q[0] for q in pts]) - pts[0][0]
+            X = np.array([q[1] for q in pts])
+            A = np.stack([np.ones_like(ts), ts], 1)
+            coef = np.linalg.lstsq(A, X, rcond=None)[0]
+            wk = np.array(path["weak"], bool)
+            v = coef[1]
+            off_line = np.abs(X - A @ coef).max(1) > np.where(wk, self.weak_tol, self.line_tol)
+            step_vx = np.diff(X[:, 0]) / np.maximum(np.diff(ts), 1e-6)
+            if off_line.any() or np.median(step_vx) > -self.median_frac * self.min_speed:
+                # not one straight, steady flight toward the robot: a stray marker that jumped onto a static one looks like a fast
+                # start (its one big step) but its other steps are ~0 - forget the oldest sample
+                path["pts"], path["weak"] = pts[1:], path["weak"][1:]
+                continue
+            if pts[0][1][0] > self.start_x and v[0] < -self.min_speed and (~wk).sum() >= min(self.min_strong, len(wk)):
+                self.shot, self.track, self.t_origin, self.last_seen = True, list(pts), pts[0][0], t
+                self.track_weak = list(path["weak"])
+                self.pending = []
+                return ev + [("start", self.t_origin, list(pts), list(path["weak"]))]
+            if np.linalg.norm(v) < 0.3 or len(pts) > 3 * self.confirm:  # a static marker, or a slow mover that is no ball
+                alive = [x for x in alive if x is not path]
+        self.pending = alive
+        return ev
+
+    def _end(self, reason, t):
+        self.shot, self.track, self.track_weak, self.pending, self.t_origin = False, [], [], [], None
+        self.quiet_until = t + self.cooldown
+        return ("end", reason, t)

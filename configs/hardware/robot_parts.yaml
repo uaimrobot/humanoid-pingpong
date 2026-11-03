@@ -1,0 +1,49 @@
+# What is bolted to the G1's wrists. Units: kg and mm.
+# These numbers are built INTO the robot model (URDF, USD, MuJoCo XML). After any change here run
+#     scripts/asset/build_asset.sh
+# Training and evaluation refuse to start while the built asset is older than this file.
+# status: measured = weighed / calipered on the real part; estimate = computed, replace when the part is weighed.
+
+robot_name: g1_29dof_dummy_left_paddle_right
+mount_x_mm: 41.5            # both hands: the Inspire hand's own mount point on the wrist_yaw link (Unitree URDF)
+
+left_hand:                  # printed dummy hand, one rigid link (left_hand_link)
+  mesh: data/robot_source/cad_v4/left_hand.stl
+  mass: 0.098               # status: estimate (PETG, 3 walls, 15 % infill; 244 g if printed solid). WEIGH IT.
+
+paddle_connector:           # printed clamp on the right wrist (design v4)
+  version: v4
+  base_mesh: data/robot_source/cad_v4/base.stl
+  cap_mesh: data/robot_source/cad_v4/cap.stl
+  base_mass: 0.0633         # status: estimate (scaled by volume from the sliced v2 part). WEIGH IT.
+  cap_mass: 0.0087          # status: estimate (same). WEIGH IT.
+  bolt_set_mass: 0.0060     # M4x40 bolt + washer + nut, each of 2
+  set_screw_mass: 0.0016    # M4x10 grub screw + captive nut, each of 4
+  pad_mass: 0.0013          # rubber pad on each face of the handle, each of 2
+  # Geometry of the printed parts, copied from the CAD (paddle_connector.py, v4). Change ONLY together with new STL files.
+  geometry_mm:
+    collar_radius: 24.9           # R_OUT
+    handle_stop_x: 35.5           # X0: where the handle's butt end sits
+    sleeve_length: 45.0           # SLEEVE_L: gripped length of the handle
+    clamp_y_base_out: -19.8       # Y_BASE_OUT
+    clamp_y_handle_half: 13.3     # YC: half handle thickness + pad
+    cap_thickness: 4.0            # CAP_T
+    clamp_z_in: 17.5              # Z_IN: half channel width
+    clamp_z_out: 24.5             # Z_OUT
+    wall_thickness: 7.0           # WALL_T
+    envelope_radius: 28.0         # ENVELOPE_R: rounded clamp corners
+    pad_thickness: 1.0            # PAD_T
+    bolt_xs: [47.5, 70.5]         # BOLT_XS
+    set_screw_xs: [44.5, 71.5]    # SET_SCREW_XS
+    set_screw_y: 0.0              # SET_SCREW_Y
+
+paddle:
+  mass: 0.127               # status: estimate (placeholder: STIGA Hardbat). WEIGH THE REAL PADDLE.
+  handle_mass: 0.030        # share of `mass` in the handle; status: estimate (wood ~0.5 g/cm3)
+  handle_thickness_mm: 24.6 # status: measured (at the butt end)
+  handle_width_mm: 33.8     # status: measured (at the butt end)
+  handle_length_mm: 103.0   # status: estimate. MEASURE IT (it sets where the blade centre is).
+  blade_length_mm: 159.0    # status: estimate (overall length 262 mm). MEASURE IT.
+  blade_width_mm: 150.0     # status: estimate. MEASURE IT.
+  blade_thickness_mm: 7.0   # blade + both rubbers
+  face_frame_mass: 0.001    # the frame link at the blade centre carries 1 g, taken off the blade

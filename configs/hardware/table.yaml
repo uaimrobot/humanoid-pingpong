@@ -1,0 +1,23 @@
+# The table and the net (ITTF), and where the table stands relative to the robot. SI units.
+# The MuJoCo scene is built from this file: run scripts/asset/build_asset.sh after a change.
+
+table:
+  near_edge_x: 0.45         # m, the table's near edge in front of the robot's station (planner and eval)
+  center_y: 0.0
+  height: 0.76
+  length: 2.74              # along x
+  width: 1.525              # along y
+  restitution: 0.93         # Nakashima et al. 2010
+  friction: 0.25            # Nakashima et al. 2010
+net:
+  height: 0.1525            # top above the table surface
+  overhang: 0.1525          # beyond each side line
+  half_thickness: 0.001
+  restitution: 0.10         # mesh: soft. status: estimate
+  friction: 0.6
+  cord_radius: 0.003
+  cord_restitution: 0.5     # status: estimate
+  cord_friction: 0.2
+  post_radius: 0.012
+  post_restitution: 0.6
+  post_friction: 0.3
