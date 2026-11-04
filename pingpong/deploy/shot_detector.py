@@ -81,11 +81,15 @@ class ShotDetector:
     def _velocity(self, k=3):
         return self._vel(self.track, k)
 
-    def _nearest_to(self, tr, t, P, free=None):
+    def _nearest_to(self, tr, t, P, free=None, pred=None):
         """Index of the marker (among free rows of P) nearest to the position `tr` (a list of (t, pos)) extrapolates to at t,
-        within the gate, else None."""
+        within the gate, else None. pred = (position, gate): an outside prediction (ball_tracker.py) in place of the extrapolation."""
         if len(P) == 0:
             return None
+        if pred is not None:
+            d = np.linalg.norm(P - np.asarray(pred[0], float), axis=1)
+            i = int(np.argmin(d))
+            return i if d[i] <= pred[1] else None
         v = self._vel(tr)
         t1, p1 = tr[-1]
         dt = t - t1
@@ -100,7 +104,9 @@ class ShotDetector:
         return i if d[i] <= gate else None
 
     # ---- the update -------------------------------------------------------------------------------------------------------
-    def update(self, t, candidates, weak=None):
+    def update(self, t, candidates, weak=None, pred=None):
+        """pred: during a shot, (position, gate) of the tracked ball predicted from outside (perception's ball tracker), which picks
+        the ball's candidate in place of the straight-line extrapolation."""
         P = np.asarray(candidates, float).reshape(-1, 3)
         W = np.zeros(len(P), bool) if weak is None else np.asarray(weak, bool).reshape(-1)
         if len(P):
@@ -110,7 +116,7 @@ class ShotDetector:
         if self.shot:
             if t - self.last_seen > self.max_gap:  # no marker near the ball for too long (also when whole frames are missing)
                 return [self._end("lost", t)]
-            i = self._nearest_to(self.track, t, P)
+            i = self._nearest_to(self.track, t, P, pred=pred)
             if i is not None:
                 p = P[i]
                 self.track.append((t, p))

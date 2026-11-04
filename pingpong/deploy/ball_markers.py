@@ -69,11 +69,11 @@ class BallMarkers:
             left = [i for i in left if i not in taken]
         return np.array(out)
 
-    def _fit(self, Q, iters=8):
+    def _fit(self, Q, iters=8, start=None, w=0.01):
         rho = self.radius
-        c0 = Q.mean(0) - self.below * rho * self.up
-        c, w = c0.copy(), 0.01  # the prior (about 1 cm): it fixes the directions the markers leave open (2 markers; 3 near a great
-        # circle) and barely moves the others
+        c0 = Q.mean(0) - self.below * rho * self.up if start is None else np.asarray(start, float)
+        c = c0.copy()  # the prior w (about 1 cm): it fixes the directions the markers leave open (2 markers; 3 near a great circle)
+        # and barely moves the others
         for _ in range(iters):
             d = c - Q
             L = np.maximum(np.linalg.norm(d, axis=1), 1e-9)
@@ -94,6 +94,42 @@ class BallMarkers:
         if np.linalg.norm(c - Q.mean(0)) > self.radius:  # not a ball's markers after all (a stray marker in the group): their mean
             return Q.mean(0), len(Q)
         return c, len(Q)
+
+    # ---- with a predicted centre (ball_tracker.py) --------------------------------------------------------------------------------
+    def fit_prior(self, Q, c_pred, P_pred, sigma, iters=6):
+        """The centre of markers Q (k, 3) given a predicted centre N(c_pred, P_pred): the minimum of
+            sum_i (|m_i - c| - r)^2 / sigma^2 + (c - c_pred)^T P_pred^-1 (c - c_pred)
+        (Gauss-Newton from c_pred). One or two markers then fix the directions they can and the prediction the rest. A marker farther
+        off the sphere than max(outlier, 3 sigma) is a ghost: the worst is dropped and the fit repeated. Returns (centre, its
+        covariance, the markers kept)."""
+        Q = self._dedupe(np.asarray(Q, float).reshape(-1, 3))
+        c_pred = np.asarray(c_pred, float)
+        Ai, wq = np.linalg.inv(P_pred), 1.0 / sigma ** 2
+        thr = max(self.outlier, 3.0 * sigma)
+        while True:
+            c = c_pred.copy()
+            for _ in range(iters):
+                d = c - Q
+                L = np.maximum(np.linalg.norm(d, axis=1), 1e-9)
+                J = d / L[:, None]
+                H = wq * J.T @ J + Ai
+                c = c - np.linalg.solve(H, wq * J.T @ (L - self.radius) + Ai @ (c - c_pred))
+            res = np.abs(np.linalg.norm(c - Q, axis=1) - self.radius)
+            if len(Q) > 1 and res.max() > thr:
+                Q = np.delete(Q, int(np.argmax(res)), axis=0)
+                continue
+            d = c - Q
+            J = d / np.maximum(np.linalg.norm(d, axis=1), 1e-9)[:, None]
+            return c, np.linalg.inv(wq * J.T @ J + Ai), Q
+
+    def fit_free(self, Q, start):
+        """The stickers-only centre of 3+ markers (no prior worth the name: an independent measurement), started at `start` so that
+        the right one of 3 markers' two mirror solutions comes out, and the smallest eigenvalue of J^T J there (the geometry: small
+        when the markers lie near one great circle, and the centre is loose across it)."""
+        c, _ = self._fit(np.asarray(Q, float).reshape(-1, 3), start=start, w=1e-4)
+        d = c - Q
+        J = d / np.maximum(np.linalg.norm(d, axis=1), 1e-9)[:, None]
+        return c, float(np.linalg.eigvalsh(J.T @ J)[0])
 
     def candidates(self, P, min_markers=None):
         """Unlabeled markers P (n, 3), table frame -> ball candidates C (m, 3) and how many markers made each (m,). min_markers:

@@ -62,14 +62,29 @@ class PerceptionMsg:
 
 
 class Perception:
-    def __init__(self, frame, detector=None, pelvis_mount=None, ball=None, track_weak=False):
+    def __init__(self, frame, detector=None, pelvis_mount=None, ball=None, track_weak=False, ball_prior="off", tracker_kw=None):
         """frame: TableFrame; detector: a ShotDetector (default settings otherwise); pelvis_mount: TableFrame.pose()'s pivot_offset /
         body_rotation for a pelvis rigid body whose pivot is not at the pelvis origin; ball: which markers are one ball, and its
         centre: a BallMarkers, or the kind of ball ("covered": one marker, the default; "stickers": dot stickers). track_weak: a
         stickered ball seen with fewer stickers than a sample needs (its centre 1-2 cm off) still helps the shot detector start and
-        follow the ball - bridging thin camera coverage - but is never sent as a ball sample (the estimator sees only good ones)."""
+        follow the ball - bridging thin camera coverage - but is never sent as a ball sample (the estimator sees only good ones).
+        ball_prior (stickered ball; implies track_weak): during a shot a BallTracker (ball_tracker.py, tracker_kw its options) predicts
+        the centre at each frame, picks the ball's markers by it and fits them with it as the prior; "off" (default): not used;
+        "assist": the ball samples are the stickers-only fits of the strong frames (independent measurements), the prior-fitted
+        centres of the weak frames follow the ball; "feed": every prior-fitted centre is a ball sample (they share the earlier frames'
+        information: the comparison case, not for the robot)."""
         self.frame, self.det = frame, detector or ShotDetector()
         self.ball = ball if isinstance(ball, BallMarkers) else BallMarkers(ball or "covered")
+        if ball_prior not in ("off", "assist", "feed"):
+            raise ValueError(f"ball_prior: off, assist or feed, not {ball_prior!r}")
+        self.ball_prior = ball_prior
+        self.tracker = None
+        self.last_track = None  # the tracker's TrackStep of the last frame (None outside a shot)
+        if ball_prior != "off":
+            from pingpong.deploy.ball_tracker import BallTracker
+
+            self.tracker = BallTracker(self.ball, **dict(tracker_kw or {}))
+            track_weak = True
         self.ball_k = {}  # markers per ball sample sent: {k: count} (a stickered ball: how many stickers OptiTrack sees)
         self.last_ball_k = 0  # ... of the last one
         self.last_candidates = (np.zeros((0, 3)), np.zeros(0, int))
@@ -102,6 +117,8 @@ class Perception:
 
     def reset(self):
         self.det.reset()
+        if self.tracker is not None:
+            self.tracker.stop()
 
     def _no_mirror(self, P):
         """Markers (table frame) without the table top's reflections: below the top, over it (a real marker is never there)."""
@@ -152,12 +169,25 @@ class Perception:
             self.n_pelvis += 1
         lat = f.t_arrival - f.t if f.t_arrival else 0.0
         out = []
-        C, K = self.ball.candidates(self._no_mirror(self.frame.point(f.markers)) if len(f.markers) else f.markers,
-                                    min_markers=1 if self.track_weak else None)
+        Pt = self._no_mirror(self.frame.point(f.markers)) if len(f.markers) else np.zeros((0, 3))
+        C, K = self.ball.candidates(Pt, min_markers=1 if self.track_weak else None)
         weak = K < self.ball.min_markers
         self.last_candidates = (C[~weak], K[~weak])  # this frame's ball candidates (table frame) and their marker counts, shot or not
-        for ev in self.det.update(f.t, C, weak):
+        pred = None
+        self.last_track = None
+        if self.tracker is not None and self.det.shot and self.tracker.active:  # the ball's markers by the prediction
+            tr = self.last_track = self.tracker.step(f.t, Pt, C[~weak])
+            if tr.centre is not None:
+                c = tr.sample if (self.ball_prior == "assist" and tr.sample is not None) else tr.centre
+                C, K, weak = c[None], np.array([tr.k]), np.array([self.ball_prior == "assist" and tr.sample is None])
+                pred = (c, np.inf)
+            else:
+                C, K, weak = np.zeros((0, 3)), np.zeros(0, int), np.zeros(0, bool)
+        for ev in self.det.update(f.t, C, weak, pred=pred):
             if ev[0] == "start":
+                if self.tracker is not None:
+                    pts_, wk_ = ev[2], (ev[3] if len(ev) > 3 else [False] * len(ev[2]))
+                    self.tracker.start([s for s, w in zip(pts_, wk_) if not w] or list(pts_))
                 self.shot_id += 1
                 self.n_starts += 1
                 pts, wk = ev[2], (ev[3] if len(ev) > 3 else [False] * len(ev[2]))
@@ -176,6 +206,8 @@ class Perception:
                 self.ball_k[k] = self.ball_k.get(k, 0) + 1
                 self.last_ball_k = k
             elif ev[0] == "end":
+                if self.tracker is not None:
+                    self.tracker.stop()
                 own.event, own.end_reason = END, ev[1]
                 self.ends[ev[1]] = self.ends.get(ev[1], 0) + 1
         own.shot_id = self.shot_id

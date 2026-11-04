@@ -255,6 +255,11 @@ def main():
     ap.add_argument("--track-weak", action="store_true",
                     help="stickers: let groups of 1-2 stickers (centre 1-2 cm off) help start and follow a shot; they are never sent as ball "
                     "samples (the estimator sees 3+ only)")
+    ap.add_argument("--ball-prior", choices=["off", "assist", "feed"], default="off",
+                    help="stickers: during a shot, predict the ball's centre from the earlier frames (pingpong/deploy/ball_tracker.py) "
+                    "and use it to pick and fit the stickers (implies --track-weak). assist: the samples sent are still stickers-only fits "
+                    "of 3+ well-spread stickers; feed: every prediction-assisted centre is sent (comparison only)")
+    ap.add_argument("--marker-sigma", type=float, default=0.003, help="--ball-prior: m per axis of one sticker marker")
     ap.add_argument("--clock", choices=["arrival", "motive"], default="arrival",
                     help="capture times of the relay's frames: arrival (arrival minus the relay's age, the default) or motive (Motive's frame "
                     "times + the median offset: no arrival jitter; 2026-11-02 on the robot it put the frames 42 ms late - under study, "
@@ -289,7 +294,13 @@ def main():
         describe_pivot(frame, "--pelvis-pivot" if a.pelvis_pivot is not None else a.table_frame)
     det = dict(DETECTOR[a.ball])
     det["line_tol"] = max(det["line_tol"], 4.0 * a.noise)
-    perc = Perception(frame, ShotDetector(**det), ball=BallMarkers(a.ball), track_weak=a.track_weak)
+    if a.ball_prior != "off" and a.ball != "stickers":
+        sys.exit("--ball-prior needs --ball stickers")
+    perc = Perception(frame, ShotDetector(**det), ball=BallMarkers(a.ball), track_weak=a.track_weak, ball_prior=a.ball_prior,
+                      tracker_kw=dict(sigma=a.marker_sigma))
+    if a.ball_prior != "off":
+        print(f"perception: ball prior {a.ball_prior}: the centre predicted from the earlier frames picks and fits the stickers "
+              f"(marker sd {a.marker_sigma * 1000:.1f} mm)", flush=True)
     live = LiveHeading(frame, perc, a.out if a.calibrate_first else a.table_frame)
     print("perception: `h` + Enter re-measures the pelvis heading live (robot standing at home, facing the table squarely)", flush=True)
     print(f"perception: ball {a.ball}: " + ("its markers within one ball diameter are one ball, a sample needs 3 or more "
@@ -352,6 +363,7 @@ def main():
                          if perc.n_flipped > n_flip_last else "")
                       + (f"; table reflections dropped {perc.n_mirror - n_mirror_last}" if perc.n_mirror > n_mirror_last else "")
                       + (f"; ball followed through 1-2 stickers {perc.n_weak} frames" if perc.track_weak else "")
+                      + (f"; tracker frames {perc.tracker.n_status or '-'}" if perc.tracker is not None else "")
                       + ("" if pub is None else f"; ROS published {pub.n_published}"
                                                          + (f" ({pub.n_errors} errors)" if pub.n_errors else "")), flush=True)
                 t_status, n_last, n_pel_last = now, perc.n_frames, perc.n_pelvis
