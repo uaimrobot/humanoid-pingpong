@@ -68,6 +68,11 @@ def shot_report(s):
         return r
     if "grav_err" in col:  # the pelvis pose perception reported against the IMU's gravity (a pelvis solved upside down is ~100-180 deg off)
         r["bad_pose"] = float((S[:, col["grav_err"]] > 30.0).mean())
+    if "g_imu_x" in col and (S[:, col["mode"]] == 0).any():  # at rest: the pelvis rigid body's pitch and roll against the IMU
+        G = S[S[:, col["mode"]] == 0]
+        gi, gm = (G[:, [col[f"g_{k}_{a}"] for a in "xyz"]] for k in ("imu", "mocap"))
+        ang = lambda g: np.degrees(np.stack([np.arctan2(g[:, 0], -g[:, 2]), np.arctan2(-g[:, 1], -g[:, 2])], 1))  # noqa: E731
+        r["axes_off"] = np.median(ang(gm) - ang(gi), axis=0)
     sw = S[(S[:, col["mode"]] == 1)]
     k = np.nonzero(sw[:, col["tts"]] <= 1e-6)[0]
     if not len(k):
@@ -138,6 +143,10 @@ def main():
     ends = {}
     for r in R:
         ends[r["end"]] = ends.get(r["end"], 0) + 1
+    ax = [r["axes_off"] for r in R if "axes_off" in r]
+    if ax:
+        print("pelvis rigid body against the IMU at rest (pitch nose down +, roll left side up +; the recorded face carries it, the policy "
+              "does not): " + " ".join(f"{x:+.1f}" for x in np.median(ax, axis=0)) + " deg")
     bp = [r["bad_pose"] for r in R if "bad_pose" in r]
     if bp:
         print(f"pelvis pose off the IMU's gravity by > 30 deg (Motive solved it upside down?): in {sum(b > 0.05 for b in bp)} of {len(bp)} "

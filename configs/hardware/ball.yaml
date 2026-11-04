@@ -12,7 +12,7 @@ air_density: 1.20           # kg/m^3
 gravity: 9.81
 
 paddle_surface:             # the blade's size comes from robot_parts.yaml
-  restitution: 0.85         # status: estimate (drop test on the real paddle)
+  restitution: 0.74         # status: measured 2026-11-04, drop test 30 cm -> 15.5 cm (0.72 without air drag, +-0.025; impact 2.4 m/s; was the estimate 0.85)
   friction: 0.6             # status: estimate (pips-out rubber; inverted rubber grips more)
   rim_segments: 32
   rim_restitution: 0.5      # wooden edge. status: estimate

@@ -61,6 +61,8 @@ class RuntimeConfig:
     freeze_steps: int = 3
     net_margin: float = 0.06
     lat_comfort: float = 0.15
+    avoid_late: bool = False  # the planner prefers a footwork step / stroke type that starts on time over a late swing (opt-in)
+    late_types: tuple = ()  # with avoid_late: for the balls late anyway, these stroke types first (the sim-tested: forehand, backhand)
     compute_scale: float = 1.0
     threaded: bool = False  # run the estimator + planner jobs on a worker thread (the robot); False: in the caller's thread, their
     # computation time delaying only when their results are usable (the simulators)
@@ -86,9 +88,11 @@ class RuntimeConfig:
 # one row of a record's "steps": time after the origin, swing clock (mode, hold, clip frame, time to strike, target), paddle face (from
 # the joints and the pelvis pose the policy sees) and its normal (the swing's sign), pelvis position and heading
 STEP_FIELDS = ("t", "mode", "hold", "clip_t", "tts", "tp_x", "tp_y", "tp_z", "face_x", "face_y", "face_z", "n_x", "n_y", "n_z",
-               "pelvis_x", "pelvis_y", "pelvis_z", "yaw", "tilt", "grav_err")
+               "pelvis_x", "pelvis_y", "pelvis_z", "yaw", "tilt", "grav_err", "g_imu_x", "g_imu_y", "g_imu_z", "g_mocap_x", "g_mocap_y", "g_mocap_z")
 # tilt: the pelvis up axis from vertical (deg) as perception reports it; grav_err: the angle between the gravity direction that pose
 # implies in the pelvis frame and the IMU's (deg): ~0 for a good pose, ~100-180 for a pelvis Motive solved upside down.
+# g_imu, g_mocap: those two gravity directions (unit, pelvis frame): a steady difference is the rigid body's pitch / roll mount error
+# (pelvis_height.axes_offset), which the recorded face carries and the policy does not.
 # Each record also gets "joint_names", "q" (joint angles, policy order, one row per step) and "q_target" (the targets sent).
 FACE_BODY = "right_paddle_face"
 
@@ -102,7 +106,8 @@ class PingPongRuntime:
         c = self.cfg
         cmd, opts = bp.run_settings(checkpoint)
         self.lib = SwingLibrary(paths.resolve(cmd["motion_file"]))
-        self.planner = bp.make_planner(cmd, opts, net_margin=c.net_margin, lat_comfort=c.lat_comfort)
+        self.planner = bp.make_planner(cmd, opts, net_margin=c.net_margin, lat_comfort=c.lat_comfort, avoid_late=c.avoid_late,
+                                       late_types=tuple(c.late_types))
         self.actor = Actor(actor_path or checkpoint)
         self.jmap = JointMap(self.lib.joint_names)
         self.swing = SwingClock(self.lib, c.dt, wait_hold=c.wait_hold, freeze_steps=c.freeze_steps,
@@ -244,7 +249,7 @@ class PingPongRuntime:
             g_p, g_i = R.T @ np.array([0.0, 0.0, -1.0]), np.asarray(gravity_b, float)
             grav_err = np.degrees(np.arccos(np.clip(g_p @ g_i / max(np.linalg.norm(g_i), 1e-9), -1.0, 1.0)))
             row = [now - t0, sw.mode, sw.hold, sw.t, sw.time_to_strike, *sw.tp, *face, *n, *pos, np.arctan2(R[1, 0], R[0, 0]),
-                   np.degrees(np.arccos(np.clip(R[2, 2], -1.0, 1.0))), grav_err]
+                   np.degrees(np.arccos(np.clip(R[2, 2], -1.0, 1.0))), grav_err, *(g_i / max(np.linalg.norm(g_i), 1e-9)), *g_p]
             rec["steps"].append([round(float(v), 5) for v in row])
             rec["q"].append([round(float(v), 4) for v in q])
             rec["q_target"].append(None)  # act() fills it in
@@ -300,7 +305,7 @@ class PingPongRuntime:
                                  time_to_strike=sw.time_to_strike)
         obs = build_obs(ang_vel_b, np.asarray(q) - self.jmap.default, dq, self.last_action, gravity_b, forward_xy(R), pos, sw,
                         with_normal=self.with_normal)
-        info.update(mode=self.swing.mode, time_to_strike=self.swing.time_to_strike, pelvis=pos)
+        info.update(mode=self.swing.mode, time_to_strike=self.swing.time_to_strike, pelvis=pos, pelvis_R=R)
         return obs, info
 
     def act(self, obs):

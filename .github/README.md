@@ -51,12 +51,12 @@ python scripts/deploy/run_perception.py run                      # later: uses c
 
 # 3. player (RoboJuDo folder)
 python scripts/run_pingpong.py -c g1_pingpong_real --dry-run     # no torque: check the pelvis pose and the timings
-python scripts/run_pingpong.py -c g1_pingpong_real --log         # the robot; the log goes to RoboJuDo/logs/pingpong/
+python scripts/run_pingpong.py -c g1_pingpong_real --log         # the robot; the log goes to RoboJuDo/logs/pingpong/ (simulation: logs/pingpong-sim/)
 ```
 
 **The heading must be within 2 degrees** (10 degrees loses half the returns). With the robot standing still at home, squarely facing the table, and BEFORE THE FIRST BALL, type `h` + Enter in perception's terminal.
 
-**Stops:** remote **A**, **Select** or **Start**, or Ctrl-C in the player. Every stop makes the legs go limp, so the rope must be able to hold the robot.
+**Stops:** remote **A**, **Select** or **Start**, or Ctrl-C in the player. Every stop makes the legs go limp, so the rope must be able to hold the robot. After a stop the player holds the robot until a second Ctrl-C ends the program (the motors are then released); with `--log` the record is written at the stop and again at the end.
 
 ## Testing the policy without a ball
 

@@ -44,8 +44,12 @@ def run_settings(checkpoint):
     return cmd, opts
 
 
-def make_planner(cmd, opts, net_margin=0.06, lat_comfort=0.15, last_types=None):
-    """The evaluation's planner for a run (live_mujoco.make_planner)."""
+def make_planner(cmd, opts, net_margin=0.06, lat_comfort=0.15, last_types=None, avoid_late=False, late_types=()):
+    """The evaluation's planner for a run (live_mujoco.make_planner). avoid_late: a footwork step or another stroke type that starts on
+    time before a late swing (eval_closed_loop.py --avoid_late); late_types: for the balls that are late anyway, these stroke types
+    first (--late_types)."""
+    if late_types and not avoid_late:
+        raise ValueError("late_types needs avoid_late")
     last = list(last_types) if last_types is not None else list(opts.get("fallback_types", []))
     cfg = PlannerCfg(velocity_mode="match_tangential", contact_offset=True, swings_npz=str(paths.resolve(cmd["motion_file"])),
                      net_margin=net_margin, random_aim=True, speed_cap=opts.get("speed_cap", 0.0),
@@ -54,7 +58,8 @@ def make_planner(cmd, opts, net_margin=0.06, lat_comfort=0.15, last_types=None):
     fw = tuple(cmd["footwork_range"]) if any(cmd["footwork_range"]) else (0.3, 0.4)
     fwf = tuple(cmd.get("footwork_range_fast") or ()) or None  # a smaller step for the fast tempos (as the evaluation)
     return FastPlanner(cfg, reach=tuple(cmd["planner_reach"]), fw=fw, lat_comfort=lat_comfort, last_types=tuple(last),
-                       fw_fast=fwf, fast_tempo=float(cmd.get("footwork_fast_tempo", 1.0)))
+                       fw_fast=fwf, fast_tempo=float(cmd.get("footwork_fast_tempo", 1.0)), avoid_late=bool(avoid_late),
+                       late_types=tuple(late_types))
 
 
 def restep_steps(cmd, override=None):
