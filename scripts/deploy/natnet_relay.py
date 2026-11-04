@@ -17,6 +17,9 @@ and orientations; with Motive > Streaming > Up Axis = Z, give --up z):
              not in it (well under 1 ms on the lab's network). Until the rate is measured (0.5 s), or if the timestamps are missing,
              --latency is used.
 
+It also watches this computer's clock against Motive's frame times (ClockCheck): `clock +0.0%` in the status, a WARNING every 10 s when
+they part by more than 1 % (perception and the player take every time from this computer's clock, so nothing else shows it).
+
 Motive's streaming settings: Unicast; Rigid Bodies, Labeled Markers and Unlabeled Markers on; units metres; the ground plane set with
 the calibration square, so that the floor is at height 0. Status every 2 s: Motive's frame rate, its latency, whether the pelvis is
 tracked, table markers and unlabeled markers per frame. Check on a real stream (then calibrate, scripts/deploy/run_perception.py):
@@ -44,6 +47,67 @@ from pingpong.deploy.mocap import MocapSender  # noqa: E402
 
 # Motive's axes -> z-up: y-up (Motive's default) is turned +90 deg about x: (x, y, z) -> (x, -z, y)
 AXES = {"y": np.array([[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]]), "z": np.eye(3)}
+
+
+class ClockCheck:
+    """Does this computer's clock run at the rate of Motive's frames? Perception and the player take every time from this computer's clock,
+    so when it runs off everything they measure runs off with it and nothing complains: on 2026-11-04, for at least the first ~20 min
+    after the G1 PC restarted, it ran 8.3 % fast (1/12, the largest rate at which chrony steers a clock, by default): Motive's 240
+    frames/s read 221, the ball fell at 8.2 m/s^2, and the player's 50 Hz loop was ~54 Hz.
+
+    Measured once per `window` s of Motive's time, between the median offsets of the window's first and last fifth (a stalled frame moves
+    neither). The raw clock (CLOCK_MONOTONIC_RAW, the oscillator itself, which no time-sync service steers) tells which side is wrong:
+    it agrees with Motive when the clock is being steered. A jump or a gap of `gap` s or more on either clock (Motive restarted or
+    paused, this program stalled) starts the window over."""
+
+    def __init__(self, window=5.0, limit=0.01, repeat=10.0, gap=0.5):
+        self.window, self.limit, self.repeat, self.gap = window, limit, repeat, gap
+        self.rate = self.rate_raw = None  # how much faster than Motive's frames this clock and the raw clock ran, the last window
+        self.bad = False
+        self._s, self._next = [], 0.0
+
+    def add(self, t_motive, t_local, t_raw=None):
+        """One frame: Motive's frame time, this computer's clock, its raw clock (None if it has none). Returns a line to print, or None."""
+        if not t_motive > 0.0:  # a stream without frame times
+            return None
+        s = self._s
+        if s and not (0.0 <= t_motive - s[-1][0] < self.gap and 0.0 <= t_local - s[-1][1] < self.gap):
+            s.clear()
+        s.append((t_motive, t_local, t_raw))
+        if t_motive - s[0][0] < self.window:
+            return None
+        has_raw = all(x[2] is not None for x in s)
+        a = np.array([(m, c, r if has_raw else 0.0) for m, c, r in s], float)
+        s.clear()
+        k = max(len(a) // 5, 1)
+        span = np.median(a[-k:, 0]) - np.median(a[:k, 0])
+
+        def drift(col):
+            return float((np.median(a[-k:, col] - a[-k:, 0]) - np.median(a[:k, col] - a[:k, 0])) / span)
+
+        self.rate, self.rate_raw = drift(1), drift(2) if has_raw else None
+        if abs(self.rate) > self.limit:
+            self.bad = True
+            if t_local < self._next:
+                return None
+            self._next = t_local + self.repeat
+            return self._warning()
+        if self.bad:
+            self.bad, self._next = False, 0.0
+            return f"natnet_relay: clock OK again: this computer's clock and Motive's frames agree ({self.rate:+.1%})."
+        return None
+
+    def _warning(self):
+        if self.rate_raw is None:
+            why = "This system has no raw clock to tell which side is wrong."
+        elif abs(self.rate_raw) < self.limit / 2:
+            why = ("Its raw hardware clock agrees with Motive: a time-sync service is steering the clock (seen after the G1 PC restarted). "
+                   "Check: `chronyc tracking`; end it now: `sudo chronyc makestep`.")
+        else:
+            why = "Its raw hardware clock disagrees too, so it is not being steered: check Motive's frame rate and sync settings."
+        return (f"natnet_relay: WARNING: this computer's clock runs {abs(self.rate) * 100:.1f} % {'FAST' if self.rate > 0 else 'SLOW'} against "
+                f"Motive's frames. {why} Until this clears, ball speeds and the player's 50 Hz loop on this computer are off by as much: "
+                "do not play.")
 
 
 class Relay:
@@ -122,7 +186,8 @@ def main():
     ap.add_argument("--status-every", type=float, default=2.0)
     a = ap.parse_args()
     tx = MocapSender(a.to, a.port)
-    relay = Relay(a.pelvis, a.table, a.up, a.latency)
+    relay, clock = Relay(a.pelvis, a.table, a.up, a.latency), ClockCheck()
+    raw_clock = (lambda: time.clock_gettime(time.CLOCK_MONOTONIC_RAW)) if hasattr(time, "CLOCK_MONOTONIC_RAW") else (lambda: None)
     print(f"natnet_relay: Motive {a.server}:{a.command_port} (unicast, {a.up}-up) -> {a.to}:{a.port}", flush=True)
     t_status, n_last = time.perf_counter(), 0
     seen = {}
@@ -136,6 +201,9 @@ def main():
         try:
             for fr in nn.frames():
                 t_rx = time.perf_counter()
+                said = clock.add(fr.timestamp, t_rx, raw_clock())
+                if said:
+                    print(said, file=sys.stderr, flush=True)
                 t_motive, pos, quat, table, markers, lat = relay.convert(fr)
                 tx.send(t_motive, lat + (time.perf_counter() - t_rx), pos, quat, markers, table_markers=table)
                 now = time.perf_counter()
@@ -148,6 +216,7 @@ def main():
                     print(f"[relay] {n / (now - t_status):5.0f} frames/s from {nn.server_name or 'Motive'} (NatNet "
                           f"{nn.natnet_version[0]}.{nn.natnet_version[1]}); latency {seen['d_lat_sum'] / max(n, 1) * 1e3:.1f} ms"
                           + (" (the --latency default: Motive's clock not measured yet)" if seen["d_n_default_latency"] else "")
+                          + (f"; clock {clock.rate:+.1%}" if clock.rate is not None else "")
                           + f"; pelvis {seen['d_n_pelvis'] / max(n, 1):.0%}; table markers {seen['d_n_table'] / max(n, 1):.1f}/frame; "
                           f"unlabeled {seen['d_n_unlabeled'] / max(n, 1):.1f}/frame; rigid bodies {names}; bad packets {nn.bad_packets}",
                           flush=True)

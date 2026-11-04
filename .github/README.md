@@ -43,6 +43,7 @@ export PINGPONG_ROOT=~/humanoid-pingpong        # in every terminal; also in ~/.
 
 ```bash
 # 1. relay (Motive streams Z-up; Motive PC 192.168.123.200, this computer 192.168.123.164)
+#    its status must read `clock +0.0%`: after a restart the G1 PC's clock can run 8 % fast (the relay then warns: do not play)
 python scripts/deploy/natnet_relay.py --up z
 
 # 2. perception, robot standing at home FACING THE TABLE
