@@ -31,6 +31,7 @@ import yaml
 from pingpong import paths
 from pingpong.planner.fast_estimator import OnlineEstimator
 from pingpong.planner.fast_planner import FastPlanner
+from pingpong.ball.ball_physics import PaddleParams
 from pingpong.planner.hitter_planner import PlannerCfg
 
 
@@ -44,17 +45,18 @@ def run_settings(checkpoint):
     return cmd, opts
 
 
-def make_planner(cmd, opts, net_margin=0.06, lat_comfort=0.15, last_types=None, avoid_late=False, late_types=()):
+def make_planner(cmd, opts, net_margin=0.06, lat_comfort=0.15, last_types=None, avoid_late=False, late_types=(), paddle_e=None):
     """The evaluation's planner for a run (live_mujoco.make_planner). avoid_late: a footwork step or another stroke type that starts on
     time before a late swing (eval_closed_loop.py --avoid_late); late_types: for the balls that are late anyway, these stroke types
-    first (--late_types)."""
+    first (--late_types). paddle_e: the paddle's restitution the planner assumes (None: ball.yaml's)."""
     if late_types and not avoid_late:
         raise ValueError("late_types needs avoid_late")
     last = list(last_types) if last_types is not None else list(opts.get("fallback_types", []))
     cfg = PlannerCfg(velocity_mode="match_tangential", contact_offset=True, swings_npz=str(paths.resolve(cmd["motion_file"])),
                      net_margin=net_margin, random_aim=True, speed_cap=opts.get("speed_cap", 0.0),
                      push_speed_ratio=opts.get("push_speed_ratio", 0.0), exclude_types=tuple(opts.get("exclude_types", [])),
-                     push_aim_types=tuple(opts.get("push_aim_types", [])), fallback_types=tuple(opts.get("fallback_types", [])))
+                     push_aim_types=tuple(opts.get("push_aim_types", [])), fallback_types=tuple(opts.get("fallback_types", [])),
+                     **({} if paddle_e is None else {"paddle": PaddleParams(restitution=float(paddle_e))}))
     fw = tuple(cmd["footwork_range"]) if any(cmd["footwork_range"]) else (0.3, 0.4)
     fwf = tuple(cmd.get("footwork_range_fast") or ()) or None  # a smaller step for the fast tempos (as the evaluation)
     return FastPlanner(cfg, reach=tuple(cmd["planner_reach"]), fw=fw, lat_comfort=lat_comfort, last_types=tuple(last),

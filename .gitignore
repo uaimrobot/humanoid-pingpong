@@ -58,6 +58,7 @@
 !/data/planner_tables/
 /data/planner_tables/*
 !/data/planner_tables/targets_mixfix_aim_mixspin.npz
+!/data/planner_tables/targets_mixfix_aim_mixspin_mixe.npz
 
 !/assets/
 /assets/*

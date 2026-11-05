@@ -5,7 +5,7 @@ Why: BallMarkers fits every frame on its own. With 1-2 stickers the centre can l
 nearest a guess below the markers' mean (1-2 cm off, so it is not sent); with 3 it picks one of the two mirror solutions by the same
 guess. A ball that is being followed has a predicted centre, which is a much better guess than that.
 
-    trk = BallTracker(markers, sigma=0.003)     # markers: the BallMarkers; sigma: m per axis of one sticker marker
+    trk = BallTracker(markers, sigma=0.0085)    # markers: the BallMarkers; sigma: m per axis of one sticker marker
     trk.start(samples)                          # [(t, pos)]: the shot detector's first samples (its "start" event)
     res = trk.step(t, P, strong)                # every later frame of the shot: capture time, the frame's markers (table frame) and
                                                 # its strong ball candidates (for reacquisition) -> TrackStep
@@ -87,9 +87,11 @@ class TrackStep:
 
 
 class BallTracker:
-    def __init__(self, markers, sigma=0.003, q_acc=0.05, q_b=10.0, b_sd0=6.0, bounce_v_sd=(0.4, 0.4, 0.25), bounce_b_sd=6.0,
+    def __init__(self, markers, sigma=0.0085, q_acc=0.05, q_b=10.0, b_sd0=6.0, bounce_v_sd=(0.4, 0.4, 0.25), bounce_b_sd=6.0,
                  gate_sigma=4.0, gate_min=0.004, geo_min=0.05, sample_sigma=None, reacquire_after=3, reacquire_radius=0.25, h=0.002):
-        """markers: BallMarkers (radius, ghost threshold); sigma: m per axis of a sticker marker; q_acc: white acceleration noise on the
+        """markers: BallMarkers (radius, ghost threshold); sigma: m per axis of a sticker marker (2026-11-04, 240 Hz: the lab's ball samples
+        scatter ~9 mm per axis; with 3 mm the filter trusted them 3x too much, its gate and ghost test dropped good stickers, and the
+        full simulated chain returned 79 % instead of 86 %); q_acc: white acceleration noise on the
         velocity [m^2/s^3]; q_b: random walk of b [m^2/s^5]; b_sd0: b's initial sd [m/s^2] (Magnus of ~150 rad/s at 8 m/s is ~7);
         bounce_v_sd, bounce_b_sd: the bounce model's error (velocity m/s, b m/s^2); gate_sigma, gate_min: the association gate;
         geo_min: the smallest eigenvalue of J^T J a stickers-only fit needs to be a sample; sample_sigma: sd of the shot detector's

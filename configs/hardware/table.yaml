@@ -7,7 +7,7 @@ table:
   height: 0.76
   length: 2.74              # along x
   width: 1.525              # along y
-  restitution: 0.93         # Nakashima et al. 2010
+  restitution: 0.945        # status: measured 2026-11-04, drop test 30 cm -> 25 cm with air drag (+-0.02; real bounces in the logs fit 0.93-0.98; Nakashima et al. 2010: 0.93)
   friction: 0.25            # Nakashima et al. 2010
 net:
   height: 0.1525            # top above the table surface

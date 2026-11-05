@@ -70,6 +70,16 @@ FRICTION_NOMINAL = 0.1  # N m, the deployment model
 # Randomization range per joint and env. It spans holosoma's training value (0) up to twice the deployment
 # value. An ASSUMPTION: the real G1's joint friction is unmeasured, and the real-robot replay (step 4) decides.
 FRICTION_RANGE = (0.0, 0.2)
+# The sticking torque measured on the real G1, hanging, at near-zero speed (2026-11-04, RoboJuDo scripts/measure_motor_delay.py: kp x step x
+# the share of the step it fell short of the gravity-loaded simulation, or the torque held without moving). N m. Lower bounds where the joint
+# never moved (ankle pitch, hip roll, right hip yaw); assumed where it was not measured (left hip yaw, shoulder yaw); wrists left out. In
+# motion the robot's legs match 25-50 % of this (replay of the 2026-11-04 20:03 plans): robustness.joint_friction_share is that share.
+FRICTION_MEASURED = {"left_hip_pitch_joint": 3.0, "right_hip_pitch_joint": 2.6, "left_hip_roll_joint": 6.5, "right_hip_roll_joint": 14.0,
+                     "left_hip_yaw_joint": 2.5, "right_hip_yaw_joint": 5.0, "left_knee_joint": 5.4, "right_knee_joint": 5.0,
+                     "left_ankle_pitch_joint": 9.5, "right_ankle_pitch_joint": 7.7, "left_ankle_roll_joint": 4.0, "right_ankle_roll_joint": 3.5,
+                     "waist_yaw_joint": 0.7, "waist_roll_joint": 0.7, "waist_pitch_joint": 0.7, "left_shoulder_pitch_joint": 0.1,
+                     "right_shoulder_pitch_joint": 0.15, "left_shoulder_roll_joint": 0.1, "right_shoulder_roll_joint": 0.25,
+                     "left_shoulder_yaw_joint": 0.2, "right_shoulder_yaw_joint": 0.2, "left_elbow_joint": 0.5, "right_elbow_joint": 0.6}
 
 
 def per_joint(values, joints=JOINTS):

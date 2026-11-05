@@ -5,8 +5,8 @@
 
 ball:
   diameter: 0.040           # m, ITTF 40 mm
-  mass: 0.0027              # kg, ITTF 2.7 g
-  drag_coeff: 0.47          # flight-path data 0.51 +/- 0.02; PACE (arXiv 2509.21690) uses 0.43
+  mass: 0.0030              # kg. status: measured 2026-11-04, the lab's stickered ball weighed 3 g (ITTF 2.7 g)
+  drag_coeff: 0.505         # status: measured. Real arcs 2026-11-03/04 fit k_drag 0.127 +/- 0.004 per m, so with 3 g C_d 0.505 (flight-path data 0.51 +/- 0.02; was 0.47 with 2.7 g, the same k_drag)
   magnus_coeff: 1.0         # C_M in F = 0.5 rho A r C_M (w x v). status: estimate, calibrate on real trajectories
 air_density: 1.20           # kg/m^3
 gravity: 9.81

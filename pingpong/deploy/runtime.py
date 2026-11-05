@@ -37,6 +37,7 @@ from pingpong.deploy import ball_pipeline as bp
 from pingpong.deploy.actor import Actor, JointMap
 from pingpong.deploy.library import SwingLibrary
 from pingpong.deploy.observation import build_obs, forward_xy
+from pingpong.deploy.pelvis_gate import PelvisGate
 from pingpong.deploy.perception import END, START, Perception
 from pingpong.deploy.manual_plans import ManualPipeline, racket_report
 from pingpong.deploy.script_plans import ScriptPipeline
@@ -63,6 +64,7 @@ class RuntimeConfig:
     lat_comfort: float = 0.15
     avoid_late: bool = False  # the planner prefers a footwork step / stroke type that starts on time over a late swing (opt-in)
     late_types: tuple = ()  # with avoid_late: for the balls late anyway, these stroke types first (the sim-tested: forehand, backhand)
+    planner_paddle_e: float = None  # the paddle restitution the planner assumes; None: ball.yaml's
     compute_scale: float = 1.0
     threaded: bool = False  # run the estimator + planner jobs on a worker thread (the robot); False: in the caller's thread, their
     # computation time delaying only when their results are usable (the simulators)
@@ -71,6 +73,7 @@ class RuntimeConfig:
     pelvis_timeout: float = 0.05  # s: a pelvis pose older than this is stale
     pelvis_extrapolate: bool = True  # carry the pelvis pose forward from its capture to `now` at its fitted velocity
     pelvis_fit_n: int = 6  # samples of the velocity fit
+    pelvis_gate: bool = True  # leave out Motive's bad solves of the pelvis (pelvis_gate.py)
     pelvis_max_ahead: float = 0.10  # s: the longest extrapolation
     detector: dict = field(default_factory=dict)  # ShotDetector overrides
     ball: str = "covered"  # in-process perception (set_frame): covered (one marker) | stickers (ball_markers.py)
@@ -107,7 +110,7 @@ class PingPongRuntime:
         cmd, opts = bp.run_settings(checkpoint)
         self.lib = SwingLibrary(paths.resolve(cmd["motion_file"]))
         self.planner = bp.make_planner(cmd, opts, net_margin=c.net_margin, lat_comfort=c.lat_comfort, avoid_late=c.avoid_late,
-                                       late_types=tuple(c.late_types))
+                                       late_types=tuple(c.late_types), paddle_e=c.planner_paddle_e)
         self.actor = Actor(actor_path or checkpoint)
         self.jmap = JointMap(self.lib.joint_names)
         self.swing = SwingClock(self.lib, c.dt, wait_hold=c.wait_hold, freeze_steps=c.freeze_steps,
@@ -144,6 +147,7 @@ class PingPongRuntime:
         self.last_action = np.zeros(len(self.lib.joint_names))
         self.pelvis = None  # (position, rotation, capture time) in the table frame
         self.pelvis_hist = []  # [(t, position, yaw)] of the latest samples (yaw unwrapped)
+        self.pelvis_gate = PelvisGate()
         self.n_msgs = self.n_pelvis_msgs = 0  # perception messages received, and those with the pelvis (the stale-pose watchdog's diagnosis)
         self.shot_t0 = None
         self.shot_id = None  # the perception shot being played (None: none, or one seen while busy)
@@ -190,11 +194,12 @@ class PingPongRuntime:
         if m.pelvis_pos is not None:
             self.n_pelvis_msgs += 1
             pos, R = np.asarray(m.pelvis_pos, float), np.asarray(m.pelvis_R, float)
-            self.pelvis = (pos, R, m.t)
             yaw = float(np.arctan2(R[1, 0], R[0, 0]))
-            if self.pelvis_hist:
-                yaw = self.pelvis_hist[-1][2] + (yaw - self.pelvis_hist[-1][2] + np.pi) % (2 * np.pi) - np.pi  # unwrapped
-            self.pelvis_hist = (self.pelvis_hist + [(m.t, pos, yaw)])[-self.cfg.pelvis_fit_n:]
+            if not self.cfg.pelvis_gate or self.pelvis_gate.accept(m.t, pos, yaw):
+                self.pelvis = (pos, R, m.t)
+                if self.pelvis_hist:
+                    yaw = self.pelvis_hist[-1][2] + (yaw - self.pelvis_hist[-1][2] + np.pi) % (2 * np.pi) - np.pi  # unwrapped
+                self.pelvis_hist = (self.pelvis_hist + [(m.t, pos, yaw)])[-self.cfg.pelvis_fit_n:]
         if self.cfg.script_plans or self.cfg.manual_port:  # shadow swings, manual planner: no ball is played
             return
         new_shot = m.event == START or (m.ball is not None and m.shot_id != self._last_shot_id)  # (a lost START: start at the sample)

@@ -259,7 +259,8 @@ def main():
                     help="stickers: during a shot, predict the ball's centre from the earlier frames (pingpong/deploy/ball_tracker.py) "
                     "and use it to pick and fit the stickers (implies --track-weak). assist: the samples sent are still stickers-only fits "
                     "of 3+ well-spread stickers; feed: every prediction-assisted centre is sent (comparison only)")
-    ap.add_argument("--marker-sigma", type=float, default=0.003, help="--ball-prior: m per axis of one sticker marker")
+    ap.add_argument("--marker-sigma", type=float, default=0.0085, help="--ball-prior: m per axis of one sticker marker (the lab's ball samples "
+                    "scatter ~9 mm per axis at 240 Hz; too small a value throws good stickers away: 3 mm cost 7 points of returns in simulation)")
     ap.add_argument("--clock", choices=["arrival", "motive"], default="arrival",
                     help="capture times of the relay's frames: arrival (arrival minus the relay's age, the default) or motive (Motive's frame "
                     "times + the median offset: no arrival jitter; 2026-11-02 on the robot it put the frames 42 ms late - under study, "

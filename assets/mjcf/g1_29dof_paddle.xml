@@ -266,10 +266,10 @@
                           <joint name="left_wrist_yaw_joint" class="wrist_yaw" />
                           <geom class="visual" mesh="left_wrist_yaw_link" />
                           <body name="left_hand_link" pos="0.0415 0 0" quat="1 0 0 0">
-                            <inertial pos="0.0787309 -0.000158651 0.00185566" mass="0.098" fullinertia="5.72671e-05 0.000203282 0.000172045 1.68216e-05 -2.14994e-06 1.59544e-06" />
+                            <inertial pos="0.0787308 -0.000158666 0.00185566" mass="0.098" fullinertia="5.72667e-05 0.00020328 0.000172044 1.68215e-05 -2.15008e-06 1.59543e-06" />
                             <geom class="visual" mesh="lh_dummy_hand" pos="0 0 0" quat="1 0 0 0" rgba="0.2 0.2 0.22 1" />
                             <geom name="left_hand_collision" class="collision" type="mesh" mesh="lh_dummy_hand" pos="0 0 0" quat="1 0 0 0" />
-                            <site name="left_palm" pos="0.0787309 -0.000158651 0.00185566" size="0.01" />
+                            <site name="left_palm" pos="0.0787308 -0.000158666 0.00185566" size="0.01" />
                           </body>
                         </body>
                       </body>
@@ -311,7 +311,7 @@
                           <joint name="right_wrist_yaw_joint" class="wrist_yaw" />
                           <geom class="visual" mesh="right_wrist_yaw_link" />
                           <body name="right_paddle_link" pos="0.0415 0 0">
-                            <inertial pos="0.125822 -0.000605574 2.027e-10" mass="0.219" fullinertia="0.000175639 0.00187799 0.00173598 -8.03255e-06 7.71519e-12 -1.16387e-12" />
+                            <inertial pos="0.13136 -0.000569197 3.40292e-11" mass="0.233" fullinertia="0.000195388 0.00203161 0.00186998 -8.76716e-06 1.47472e-12 -5.66988e-13" />
                             <geom name="vis_connector_base" group="1" density="0" contype="0" conaffinity="0" rgba="0.25 0.48 0.84 1" pos="0 0 0" quat="1 0 0 0" type="mesh" mesh="rp_connector_base" />
                             <geom name="vis_connector_cap" group="1" density="0" contype="0" conaffinity="0" rgba="0.91 0.57 0.23 1" pos="0 0 0" quat="1 0 0 0" type="mesh" mesh="rp_connector_cap" />
                             <geom name="vis_paddle_handle" group="1" density="0" contype="0" conaffinity="0" rgba="0.85 0.72 0.54 1" pos="0.087 0 0" quat="1 0 0 0" type="box" size="0.0515 0.0123 0.0169" />
