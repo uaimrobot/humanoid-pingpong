@@ -12,7 +12,11 @@ A message is one line of JSON, positions in the table frame of the FIRST robot (
     markers  the table's stickers      loose  every unlabeled marker      balls  the ball candidates' centres
     robots   [{name, home [x, y, yaw], torso [position, quaternion] or null when not tracked, pelvis (the same), note, joints {names, q,
              gravity} or null: the robot's own joint angles and gravity direction, from its player while that runs}]
-    samples  the ball samples sent to a player since the last message: [robot's index, shot id, x, y, z]"""
+    samples  the ball samples sent to a player since the last message: [robot's index, shot id, x, y, z]
+
+While a robot's joint angles come, its torso is the one of THEIR instant, not the newest (2026-12-15): the waist turns up to 280 deg/s in a
+swing, and with angles 40 ms older than the torso the picture's pelvis was up to 9 deg and its feet 9 cm off for a moment (MuJoCo, 6 balls;
+of the same instant: 0.7 deg, 5 mm)."""
 
 from __future__ import annotations
 
@@ -22,6 +26,7 @@ import select
 import socket
 import threading
 import time
+from collections import deque
 
 import numpy as np
 
@@ -29,6 +34,8 @@ from pingpong.deploy.table_frame import mat_to_quat_xyzw
 
 PORT = 7785
 SEEN = 0.25  # s: a body not tracked for longer than this is shown as lost
+JOINTS_AGE = 0.004  # s: how old the joint angles are when they are read here: the motors' own delay, the cable, the wait for the next frame
+SAME = 0.012  # s: a torso this close in time to the joint angles is of the same instant
 
 
 def _r(x):
@@ -36,16 +43,17 @@ def _r(x):
 
 
 class ViewSender:
-    def __init__(self, host, port, frames, names, hz=30.0):
+    def __init__(self, host, port, frames, names, hz=60.0):
         """frames, names: every robot's TableFrame and name; the first one's frame is the one everything is sent in."""
-        self.addr, self.period, self.names = (host, port), 1.0 / hz, list(names)
+        self.addr, self.period, self.names = (host, port), 1.0 / hz - 0.002, list(names)  # (2 ms: frames come in steps of 4 or 8)
         D = frames[0]
         self.to_view = [(D.R.T @ F.R, D.R.T @ (F.origin - D.origin)) for F in frames]  # each robot's table frame -> the first one's
         self.base = D
         self.table = dict(origin=_r(D.origin), R=np.asarray(D.R, float).tolist(), length=D.length, width=D.width, height=D.table_height)
         self.homes = [_r([p[0], p[1], np.arctan2(R[1, 0], R[0, 0])]) for R, p in self.to_view]
         self.last = [{} for _ in frames]  # robot -> body -> (position, rotation, time)
-        self.last_joints = [(None, -np.inf) for _ in frames]  # robot -> (decode_joints(), time)
+        self.torso = [deque(maxlen=60) for _ in frames]  # robot -> its torso's latest (position, rotation, time)
+        self.last_joints = [deque(maxlen=6) for _ in frames]  # robot -> its latest (decode_joints(), time they were read at)
         self.samples, self.balls, self.markers, self.loose, self.notes = [], [], None, [], [""] * len(frames)
         self.t_sent, self.n_sent, self.n_dropped, self.connected, self.stop = -np.inf, 0, 0, False, False
         self.q = queue.Queue(maxsize=2)
@@ -59,6 +67,7 @@ class ViewSender:
             return
         if m.torso_pos is not None:
             self.last[i]["torso"] = (m.torso_pos, m.torso_R, m.t)
+            self.torso[i].append(self.last[i]["torso"])
         if m.pelvis_pos is not None:
             self.last[i]["pelvis"] = (m.pelvis_pos, m.pelvis_R, m.t)
         if m.ball is not None:
@@ -66,7 +75,21 @@ class ViewSender:
 
     def joints(self, i, d, t):
         """The joint angles robot i's player sent back (perception.decode_joints) at time t."""
-        self.last_joints[i] = (d, t)
+        self.last_joints[i].append((d, t - JOINTS_AGE))
+
+    def _robot(self, i, t):
+        """Robot i for a message at time t: its bodies, its joint angles or None. With joint angles: the newest ones a torso of the same
+        instant has come for, and that torso."""
+        b, J = dict(self.last[i]), [x for x in self.last_joints[i] if t - x[1] < SEEN]
+        if not J:
+            return b, None
+        for jn, tj in reversed(J):
+            if "torso" in b and b["torso"][2] >= tj - 0.002:
+                near = min(self.torso[i], key=lambda x: abs(x[2] - tj))
+                if abs(near[2] - tj) < SAME:
+                    b["torso"] = near
+                    return b, jn
+        return b, J[-1][0]
 
     def frame(self, f, balls, t):
         """The raw frame f (as the first robot's perception got it), its ball candidates' centres (the first robot's frame), the time."""
@@ -81,8 +104,8 @@ class ViewSender:
         if t - self.t_sent < self.period:
             return
         self.t_sent = t
-        snap = (t, [dict(b) for b in self.last], self.samples, self.balls, self.markers, self.loose, list(self.notes),
-                list(self.last_joints))
+        robots = [self._robot(i, t) for i in range(len(self.names))]
+        snap = (t, [b for b, _ in robots], self.samples, self.balls, self.markers, self.loose, list(self.notes), [j for _, j in robots])
         try:
             self.q.put_nowait(snap)
             self.samples, self.balls = [], []
@@ -92,10 +115,10 @@ class ViewSender:
 
     def encode(self, t, last, samples, balls, markers, loose, notes, joints):
         robots = []
-        for (R, p), b, name, home, note, (jn, tj) in zip(self.to_view, last, self.names, self.homes, notes, joints):
+        for (R, p), b, name, home, note, jn in zip(self.to_view, last, self.names, self.homes, notes, joints):
             body = lambda k: None if k not in b or t - b[k][2] > SEEN else [_r(p + R @ b[k][0]), _r(mat_to_quat_xyzw(R @ b[k][1]))]  # noqa: B023,E731
             robots.append(dict(name=name, home=home, torso=body("torso"), pelvis=body("pelvis"), note=note,
-                               joints=jn if t - tj < SEEN else None))
+                               joints=jn))
         room = lambda P: [] if P is None or not len(P) else _r(self.base.point(P))  # noqa: E731
         d = dict(t=t, table=self.table, markers=room(markers), loose=room(loose), balls=_r(balls) if len(balls) else [], robots=robots,
                  samples=[[i, int(s), *_r(self.to_view[i][1] + self.to_view[i][0] @ x)] for i, s, x in samples])

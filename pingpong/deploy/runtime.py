@@ -412,10 +412,8 @@ class PingPongRuntime:
             self._rec_pending = keep
 
     def _send_joints(self, now, q, gravity_b):
-        """The joint angles and the gravity direction back to the Motive PC, while its viewer is open (25 times a second): for looking
-        only, whatever goes wrong here is not the player's problem."""
-        if now - self._joints_sent < 0.038 and now >= self._joints_sent:
-            return
+        """The joint angles and the gravity direction back to the Motive PC, every control step while its viewer is open (1 kB, 0.02 ms):
+        for looking only, whatever goes wrong here is not the player's problem."""
         self._joints_sent = now
         try:
             sock, addr = self._joints_to

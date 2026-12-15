@@ -47,7 +47,7 @@ COLORS = ((0.25, 0.55, 0.95), (0.95, 0.70, 0.20))  # robot 1 blue, robot 2 yello
 LOST = (0.85, 0.15, 0.15)
 SOLID, GUESSED = 0.45, 0.12  # how solid the robot is drawn (its axes are inside it), and its legs while their angles are unknown
 SILENT = 1.0  # s without a message: said in the window
-AVERAGE = 30  # messages (1 s) whose middle value the numbers are
+AVERAGE = 60  # messages (1 s) whose middle value the numbers are
 
 
 def robot_body(prefix, rgb):
@@ -332,7 +332,7 @@ def main():
             v.opt.geomgroup[1] = 1
             can_write = hasattr(v, "set_texts")
             while v.is_running():
-                got = rx.poll(timeout=1 / 30)
+                got = rx.poll(timeout=1 / 60)
                 now = time.perf_counter()
                 if (rx.conn is not None) != had:
                     had = rx.conn is not None
