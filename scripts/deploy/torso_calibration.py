@@ -19,6 +19,18 @@ seconds still in the ready pose, then shadow swings (script_plans) - the waist m
     $PY scripts/deploy/torso_calibration.py <record>.json [...] --frame calibration/table_frame.json            # report only
     $PY scripts/deploy/torso_calibration.py <record>.json --frame calibration/table_frame.json --write          # + save the mount
 
+WITHOUT a pelvis rigid body (2026-12-15): the robot is its own reference, standing with its TOES ON A LINE (pingpong/deploy/toe_line.py).
+Tape a line on the floor, parallel to the table's near edge and --toes metres from it (measured on the floor, from straight below the
+edge), and mark where the table's centre line crosses it. The robot stands before the table with both feet flat, the toe tips on the
+line, the mark in the middle between the feet. It may hang in the gantry with limp legs as long as both soles lie flat. Record ~20 s with
+perception streaming (the mount in --frame may be the rough one `calibrate` makes):
+
+    python scripts/run_pingpong.py -c g1_pingpong_real --dry-run --pose-body torso --pose-record toes_1.json --max-seconds 20   # robot
+    $PY scripts/deploy/torso_calibration.py toes_1.json [toes_2.json ...] --toes 0.40 --frame calibration/table_frame.json --write
+
+Several records = the robot placed on the line anew each time: their mean is better than one, and their spread shows how well the toes
+were placed. Turning the torso left and right by hand during a record (the feet staying where they are) also measures the timing.
+
 The pelvis rigid body's own calibration errors (its heading measured facing the table, its pivot) pass into the torso mount: the torso
 is exactly as good as the pelvis it was calibrated against. Simulation check: scripts/deploy/sim_runtime.py --stream both --pose_record.
 """
@@ -32,11 +44,15 @@ import numpy as np
 
 ROOT = next(p for p in Path(__file__).resolve().parents if (p / "pingpong" / "__init__.py").exists())
 sys.path.insert(0, str(ROOT))
-from pingpong.deploy.table_frame import quat_xyzw_to_mat  # noqa: E402
+from pingpong.deploy.table_frame import mat_to_quat_xyzw, quat_xyzw_to_mat  # noqa: E402
 from pingpong.deploy.torso_pose import TORSO_BODY  # noqa: E402
 from pingpong.deploy.body_fk import BodyFK  # noqa: E402
+from pingpong.deploy.toe_line import ToeStand  # noqa: E402
 
 SPEED_BINS = (0.0, 0.3, 1.0, 3.0, np.inf)  # rad/s of the waist (its fastest joint)
+FEET_STILL = 0.004  # m: --toes: a frame whose feet are this far from where they stood relative to each other is left out (a foot moved)
+MAX_SIDE = 0.15  # m: --toes: torso_link's origin is at most this far sideways from the middle of stickers on the torso
+MAX_STANDS = (3.0, 0.02)  # deg, m: --toes: two records whose mounts differ by more than this: one was not placed well
 
 
 def yaw_of(R):
@@ -58,7 +74,45 @@ def mean_rotation(Rs):
     return U @ D @ Vt
 
 
-def load(paths_):
+def feet_rows(d, path, toes, centre):
+    """The record's rows with the pelvis as the toes on the line give it, in place of a measured one (toe_line.py)."""
+    legs = d.get("legs")
+    if not legs:
+        raise ValueError(f"{path}: no leg angles in it (recorded by an older version of this folder on the robot): --toes needs them. "
+                         "Update the robot's copy and record again")
+    stand, out, rel, info, n_lift = ToeStand(), [], [], [], 0
+    if list(stand.legs) != list(legs):
+        raise ValueError(f"{path}: leg joints {legs} are not the model's {stand.legs}")
+    got = [r for r in d["rows"] if len(r) >= 18 + len(legs) + 3 and r[18] is not None]
+    for r in got:
+        s = stand.pelvis(dict(zip(legs, r[18:18 + len(legs)])), r[18 + len(legs):21 + len(legs)], toes, centre)
+        if not s.flat:
+            n_lift += 1
+            info.append(s)
+            continue
+        out.append(list(r[:11]) + list(s.pos) + list(mat_to_quat_xyzw(s.R)))
+        rel.append(s.rel)
+        info.append(s)
+    if not got or len(out) < 0.5 * len(got):
+        t, dz = (np.median([max(s.tilt) for s in info]), np.median([abs(s.dz) for s in info])) if info else (np.nan, np.nan)
+        raise ValueError(f"{path}: both feet flat on the floor in only {len(out)} of {len(got)} frames (median: a sole {t:.1f} deg from level, "
+                         f"{1000 * dz:.0f} mm between the soles' heights). Put both soles flat on the floor and record again")
+    dev = np.linalg.norm(np.array(rel) - np.median(rel, axis=0), axis=1)
+    keep = dev < FEET_STILL
+    if keep.mean() < 0.5:
+        raise ValueError(f"{path}: the feet moved during the recording ({1000 * np.percentile(dev, 90):.0f} mm): they must stay on the line")
+    turn, apart = np.median([s.foot_turn for s in info]), np.median([s.apart for s in info])
+    print(f"  feet: flat in {len(out) / len(got):.0%} of the frames, {apart * 100:.0f} cm apart, pointing {turn:+.1f} deg "
+          f"({'left' if turn > 0 else 'right'}) of the table's direction when the toes are on the line"
+          + (f"; {np.sum(~keep)} frames left out (a foot moved)" if not keep.all() else ""))
+    if abs(turn) > 5.0:
+        print("  <-- that is a lot: are both toe tips really on the line, and the feet about straight?")
+    if apart < 0.18:
+        print("  <-- the feet are close together, which makes the heading less exact: 20 cm apart or more")
+    return [r for r, k in zip(out, keep) if k]
+
+
+def load(paths_, toes=None, centre=0.0):
     rows, waist, q_age = [], None, set()
     for p in paths_:
         d = json.load(open(p))
@@ -67,13 +121,31 @@ def load(paths_):
         elif d["waist"] != waist:
             raise ValueError(f"{p}: waist joints {d['waist']} vs {waist}")
         q_age.add(float(d.get("torso_q_age", 0.0)))
-        rs = [r for r in d["rows"] if r[11] is not None]  # with the pelvis
+        if toes is not None:
+            print(f"{p}: {len(d['rows'])} torso frames (pose_body {d.get('pose_body')}, torso_q_age {1000 * float(d.get('torso_q_age', 0.0)):g} ms)")
+            rows.append(np.array(feet_rows(d, p, toes, centre), float).reshape(-1, 18))
+            continue
+        rs = [r[:18] for r in d["rows"] if r[11] is not None]  # with the pelvis
         rows.append(np.array(rs, float).reshape(-1, 18) if rs else np.zeros((0, 18)))
         print(f"{p}: {len(d['rows'])} torso frames, {len(rs)} with the pelvis too (pose_body {d.get('pose_body')}, torso_q_age "
               f"{1000 * float(d.get('torso_q_age', 0.0)):g} ms)")
     if len(q_age) > 1:
         raise ValueError(f"the records were taken with different torso_q_age {sorted(q_age)}: calibrate them apart")
     return rows, waist, q_age.pop()
+
+
+def fit_mount(RX, pX, slow):
+    """Robust mean of the frames' own mounts over the slow frames: a first mean, then the frames within 3 robust sd (and 1 deg / 5 mm at
+    least) of it. -> rotation, offset, the frames kept, every frame's distance from the mean (deg, m)."""
+    sel = slow.copy()
+    for _ in range(2):
+        R0, p0 = mean_rotation(RX[sel]), np.median(pX[sel], axis=0)
+        ang = rot_angle(np.einsum("ji,njk->nik", R0, RX))
+        dist = np.linalg.norm(pX - p0, axis=1)
+        mad_a = 1.4826 * np.median(ang[slow]) + 1e-9
+        mad_d = 1.4826 * np.median(dist[slow]) + 1e-9
+        sel = slow & (ang < max(3 * mad_a, 1.0)) & (dist < max(3 * mad_d, 0.005))
+    return mean_rotation(RX[sel]), pX[sel].mean(axis=0), sel, ang, dist
 
 
 def main():
@@ -85,17 +157,27 @@ def main():
     ap.add_argument("--mount_out", default=None, help="also write the new mount alone to this json (sim_runtime.py --torso_mount)")
     ap.add_argument("--slow", type=float, default=0.3, help="rad/s: frames with every waist joint slower than this fit the mount")
     ap.add_argument("--min_frames", type=int, default=50)
+    ap.add_argument("--toes", type=float, default=None, metavar="M", help="no pelvis rigid body: the robot stood with its toe tips on a line "
+                    "this far (m) from the table's near edge, measured on the floor (see above)")
+    ap.add_argument("--centre", type=float, default=0.0, metavar="M", help="with --toes: the middle between the feet was this far left of the "
+                    "table's centre line (right: negative)")
     a = ap.parse_args()
     if a.write and not a.frame:
         ap.error("--write needs --frame")
+    if a.toes is not None and not 0.0 <= a.toes <= 1.5:
+        ap.error(f"--toes {a.toes:g}: metres from the table's edge to the line (0.40 = 40 cm)")
 
-    rows, waist, q_age = load(a.records)
+    try:
+        rows, waist, q_age = load(a.records, a.toes, a.centre)
+    except (ValueError, OSError) as e:
+        sys.exit(f"torso_calibration: {e}")
+    ref = "measured pelvis" if a.toes is None else "pelvis from the feet"
     fk = BodyFK([TORSO_BODY])
     if fk.joints(TORSO_BODY) != list(waist):
         raise ValueError(f"the record's waist joints {waist} are not the model's {fk.joints(TORSO_BODY)}")
     # per record: time order, waist speed by difference (gaps > 0.1 s: no speed)
-    T, W, Wd, Ps, Rs, Pp, Rp = [], [], [], [], [], [], []
-    for r in rows:
+    T, W, Wd, Ps, Rs, Pp, Rp, K = [], [], [], [], [], [], [], []
+    for k, r in enumerate(rows):
         if not len(r):
             continue
         r = r[np.argsort(r[:, 0])]
@@ -110,11 +192,12 @@ def main():
         T.append(t), W.append(w), Wd.append(wd)
         Ps.append(r[:, 4:7]), Rs.append(np.array([quat_xyzw_to_mat(q) for q in r[:, 7:11]]))
         Pp.append(r[:, 11:14]), Rp.append(np.array([quat_xyzw_to_mat(q) for q in r[:, 14:18]]))
+        K.append(np.full(len(r), k))
     if not T:
         sys.exit("no frame has both rigid bodies: was the pelvis tracked (natnet_relay.py --pelvis) while recording?")
     t, w, wd = np.concatenate(T), np.concatenate(W), np.concatenate(Wd)
     ps, Rs_, pp, Rp_ = np.concatenate(Ps), np.concatenate(Rs), np.concatenate(Pp), np.concatenate(Rp)
-    n = len(t)
+    n, rec = len(t), np.concatenate(K)
     F = [fk.pose(TORSO_BODY, dict(zip(waist, wi))) for wi in w]
     pf, Rf = np.array([f[0] for f in F]), np.array([f[1] for f in F])
     # torso_link from the pelvis, and X = sent^-1 @ torso_link per frame
@@ -122,22 +205,45 @@ def main():
     ptl = pp + np.einsum("nij,nj->ni", Rp_, pf)
     RX = np.einsum("nji,njk->nik", Rs_, Rtl)
     pX = np.einsum("nji,nj->ni", Rs_, ptl - ps)
+    # the rate at which the angles' timing turns the pelvis made from them: the waist's yaw; from the feet also the legs', which turn the
+    # pelvis on them (a measured pelvis carries the camera's own time)
+    wy = wd[:, list(waist).index("waist_yaw_joint")] if "waist_yaw_joint" in waist else wd[:, 0]
     speed = np.nanmax(np.abs(wd), axis=1)
+    if a.toes is not None:
+        py = np.full(n, np.nan)
+        for k in np.unique(rec):
+            i = np.flatnonzero(rec == k)
+            dt = np.diff(t[i])
+            with np.errstate(divide="ignore", invalid="ignore"):
+                d = np.where((dt > 1e-4) & (dt < 0.1), wrap(np.diff(yaw_of(Rp_[i]))) / dt, 0.0)
+            py[i[1:]] = d
+            py[i[0]] = d[0] if len(d) else np.nan
+        wy, speed = wy + py, np.fmax(speed, np.abs(py))
     slow = np.isfinite(speed) & (speed < a.slow)
-    print(f"\n{n} frames with both rigid bodies; waist speed (fastest joint) p50 / p90 / max {np.nanpercentile(speed, 50):.2f} / "
-          f"{np.nanpercentile(speed, 90):.2f} / {np.nanmax(speed):.2f} rad/s; {slow.sum()} slow (< {a.slow:g} rad/s) fit the mount")
+    print(f"\n{n} frames with {'both rigid bodies' if a.toes is None else 'the torso and the feet on the line'}; waist speed (fastest joint) "
+          f"p50 / p90 / max {np.nanpercentile(speed, 50):.2f} / {np.nanpercentile(speed, 90):.2f} / {np.nanmax(speed):.2f} rad/s; "
+          f"{slow.sum()} slow (< {a.slow:g} rad/s) fit the mount")
     if slow.sum() < a.min_frames:
         sys.exit(f"too few slow frames ({slow.sum()} < {a.min_frames}): record a few seconds with the robot still")
-    # robust mean over the slow frames: a first mean, then the frames within 3 robust sd (and 1 deg / 5 mm at least) of it
-    sel = slow.copy()
-    for _ in range(2):
-        R0, p0 = mean_rotation(RX[sel]), np.median(pX[sel], axis=0)
-        ang = rot_angle(np.einsum("ji,njk->nik", R0, RX))
-        dist = np.linalg.norm(pX - p0, axis=1)
-        mad_a = 1.4826 * np.median(ang[slow]) + 1e-9
-        mad_d = 1.4826 * np.median(dist[slow]) + 1e-9
-        sel = slow & (ang < max(3 * mad_a, 1.0)) & (dist < max(3 * mad_d, 0.005))
-    RX0, pX0 = mean_rotation(RX[sel]), pX[sel].mean(axis=0)
+    if a.toes is None or len(np.unique(rec[slow])) < 2:
+        RX0, pX0, sel, ang, dist = fit_mount(RX, pX, slow)
+    else:  # one mount per stand, every stand counts the same
+        fits = {k: fit_mount(RX[rec == k], pX[rec == k], slow[rec == k]) for k in np.unique(rec) if slow[rec == k].sum() >= a.min_frames}
+        if not fits:
+            sys.exit(f"no record has {a.min_frames} slow frames: record a few seconds with the robot still")
+        RX0, pX0 = mean_rotation(np.array([f[0] for f in fits.values()])), np.mean([f[1] for f in fits.values()], axis=0)
+        sel, ang, dist = np.zeros(n, bool), np.zeros(n), np.zeros(n)
+        print("  each stand's mount against their mean:")
+        for k, f in fits.items():
+            sel[rec == k], ang[rec == k], dist[rec == k] = f[2], f[3], f[4]
+            off = (float(rot_angle(RX0.T @ f[0])), float(np.linalg.norm(f[1] - pX0)))
+            print(f"    {Path(a.records[k]).name}: {off[0]:.1f} deg, {1000 * off[1]:.0f} mm")
+        F_ = list(fits.values())
+        pairs = [(float(rot_angle(g[0].T @ f[0])), float(np.linalg.norm(g[1] - f[1]))) for i, f in enumerate(F_) for g in F_[:i]] or [(0.0, 0.0)]
+        worst = max(p[0] for p in pairs), max(p[1] for p in pairs)
+        print(f"    two stands differ by at most {worst[0]:.1f} deg, {1000 * worst[1]:.0f} mm")
+        if worst[0] > MAX_STANDS[0] or worst[1] > MAX_STANDS[1]:
+            print("    <-- the stands do not agree: were the toes on the line and the mark in the middle every time? Record the odd one again")
     print(f"  the frames' own mounts around their mean: rotation p50 / p95 {np.percentile(ang[sel], 50):.2f} / "
           f"{np.percentile(ang[sel], 95):.2f} deg, offset p50 / p95 {1000 * np.percentile(dist[sel], 50):.1f} / "
           f"{1000 * np.percentile(dist[sel], 95):.1f} mm ({sel.sum()} kept of {slow.sum()} slow)")
@@ -162,7 +268,14 @@ def main():
     dyaw = np.degrees(wrap(yaw_of(Rp_hat) - yaw_of(Rp_)))
     dpos = 1000 * np.linalg.norm(pp_hat - pp, axis=1)
     dtilt = np.degrees(np.arccos(np.clip(np.einsum("ni,ni->n", Rp_hat[:, :, 2], Rp_[:, :, 2]), -1, 1)))
-    print("\ncheck: the pelvis made from the torso vs the measured pelvis, by waist speed (fastest joint)")
+    if a.toes is not None:
+        side = float(np.linalg.norm(pivot_new[:2]))
+        if side > MAX_SIDE:
+            print(f"  <-- torso_link's origin would be {side * 100:.0f} cm sideways from the stickers' middle, which cannot be on a torso: is --toes "
+                  f"{a.toes:g} the distance in METRES from the table's edge to the line, and was the robot at this calibration's end of the table?")
+            if a.write:
+                sys.exit("nothing written")
+    print(f"\ncheck: the pelvis made from the torso vs the {ref}, by waist speed (fastest joint)")
     print("  rad/s        frames  heading p50 / p95 / max deg   tilt p95 deg   position p50 / p95 mm")
     for lo, hi in zip(SPEED_BINS[:-1], SPEED_BINS[1:]):
         m = np.isfinite(speed) & (speed >= lo) & (speed < hi)
@@ -172,7 +285,6 @@ def main():
         print(f"  {lo:4.1f}-{hi:<5.1f} {m.sum():9d}  {np.percentile(h, 50):6.2f} / {np.percentile(h, 95):5.2f} / {h.max():5.2f}"
               f"        {np.percentile(dtilt[m], 95):5.2f}       {np.percentile(dpos[m], 50):5.1f} / {np.percentile(dpos[m], 95):5.1f}")
     # timing: heading error ~ -(waist yaw rate) x delta, delta = the angles' instant minus the capture's
-    wy = wd[:, list(waist).index("waist_yaw_joint")] if "waist_yaw_joint" in waist else wd[:, 0]
     m = np.isfinite(wy) & (np.abs(wy) > 0.5)
     timing = None
     if m.sum() >= a.min_frames:
@@ -184,16 +296,19 @@ def main():
               f"{np.percentile(np.abs(resid), 95):.2f} deg once removed. RuntimeConfig.torso_q_age: {1000 * q_age:g} -> "
               f"{1000 * (q_age - delta):.1f} ms" + ("  (|offset| < 2 ms: leave it)" if abs(delta) < 0.002 else ""))
     else:
-        print(f"\ntiming: not measured - only {m.sum()} frames with the waist turning > 0.5 rad/s (record shadow swings)")
+        how = "record shadow swings" if a.toes is None else "turn the torso left and right by hand while recording"
+        print(f"\ntiming: not measured - only {m.sum()} frames with the waist turning > 0.5 rad/s ({how})")
 
     out = dict(torso_rotation=B_new.tolist(), torso_pivot=pivot_new.tolist(), frames=int(n), fit_frames=int(sel.sum()), timing=timing,
-               records=[str(p) for p in a.records])
+               records=[str(p) for p in a.records], toes=a.toes)
     if a.mount_out:
         json.dump(out, open(a.mount_out, "w"), indent=1)
         print(f"-> {a.mount_out}")
     if a.write:
         fr["torso_rotation"], fr["torso_pivot"] = B_new.tolist(), pivot_new.tolist()
-        fr["torso_calibration"] = dict(records=[str(p) for p in a.records], frames=int(n), fit_frames=int(sel.sum()), timing=timing)
+        fr["torso_calibration"] = dict(records=[str(p) for p in a.records], frames=int(n), fit_frames=int(sel.sum()), timing=timing,
+                                       reference="pelvis rigid body" if a.toes is None else "toes on a line", toes=a.toes, centre=a.centre)
+        fr.pop("torso_rough", None)  # (the rough mount `calibrate` starts with is replaced)
         json.dump(fr, open(a.frame, "w"), indent=1)
         print(f"-> {a.frame}: torso_rotation, torso_pivot saved (perception uses them at its next start)")
 

@@ -10,15 +10,17 @@ robots: the ball estimator, the planner, the policy, and the torso -> pelvis con
 frame's capture time).
 
     python scripts/deploy/run_motive_pc.py check                     # what Motive streams: frame rate, rigid bodies by name; sends nothing
-    python scripts/deploy/run_motive_pc.py calibrate                 # both robots at home, standing still, pelvis_1 and pelvis_2 tracked
+    python scripts/deploy/run_motive_pc.py calibrate                 # both robots at home, standing still, facing the table
     python scripts/deploy/run_motive_pc.py calibrate --robot robot_1 # one robot only
     python scripts/deploy/run_motive_pc.py run                       # play (--robot robot_1: one robot only)
 
-The set-up (rigid body names, addresses, calibration files) is configs/hardware/two_robots.yaml (--config). While `run` is running, `h 1` /
-`h 2` + Enter re-measures that robot's pelvis heading, as `h` does in run_perception.py (before the first ball; needs its pelvis rigid body).
+The set-up (rigid body names, addresses, calibration files) is configs/hardware/two_robots.yaml (--config).
 
-The torso mount of each robot is measured as before (scripts/deploy/torso_calibration.py, --frame calibration/robot_1.json --write, on this
-PC, with the pose record copied from the robot); `calibrate` keeps it.
+No pelvis stickers are needed (2026-12-15). `calibrate` gives each robot a ROUGH torso mount at first (the robot taken as standing perfectly
+straight and square). It is replaced once per robot by a recording with the robot's TOES ON A LINE: scripts/deploy/torso_calibration.py
+<record from the robot> --toes 0.40 --frame calibration/robot_1.json --write, on this PC. Later `calibrate`s keep it; after the stickers or the
+rigid body in Motive changed, `calibrate --recalibrate-torso` starts again. With a pelvis rigid body in the set-up (`pelvis: pelvis_1`),
+`calibrate` measures its heading, and `h 1` / `h 2` + Enter during `run` measures it again (before the first ball).
 
 `run` refuses to start when the two calibrations do not describe the same table (one is older than the table's last move, or both robots
 were calibrated at the same end). A robot that cannot be reached does not stop the other one's stream. Status every 2 s, a line per robot.
@@ -45,7 +47,8 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from natnet_client import DEFAULT_COMMAND_PORT, NatNetClient  # noqa: E402
 from natnet_relay import AXES, ClockCheck, Relay  # noqa: E402
-from run_perception import LiveHeading, calibrate_frames, describe_pivot, describe_torso, pelvis_heading_from  # noqa: E402
+from run_perception import (ROUGH_TORSO, LiveHeading, calibrate_frames, describe_pivot, describe_torso, pelvis_heading_from,  # noqa: E402
+                            tracked_share)
 
 from pingpong import config  # noqa: E402
 from pingpong.deploy.ball_markers import DETECTOR, KINDS, BallMarkers  # noqa: E402
@@ -114,6 +117,7 @@ class Robot:
         self.name, self.number, self.r, self.top = name, number, r, top  # number: its place in the set-up (`h 1`, `h 2`)
         self.relay = Relay(r["pelvis"], motive["table"], motive["up"], motive["latency"], torso_name=r["torso"])
         self.perc = self.live = self.tx = None
+        self.rough = False  # its torso mount is the rough first one: the toes have not been on the line yet
         self.keys = queue.Queue()
         self.n_send_errors, self.send_error = 0, ""
         self.ages, self.pose, self.n_ball, self._last = [], None, 0, {}
@@ -133,10 +137,15 @@ class Robot:
         path = self.r["calibration"]
         if not Path(path).exists():
             raise SetupError(f"{self.name}: no calibration at {path}: run `calibrate` first")
-        frame = TableFrame.from_dict(json.loads(Path(path).read_text()))
+        d = json.loads(Path(path).read_text())
+        frame = TableFrame.from_dict(d)
         self.say(f"table frame: {frame.describe()} ({path})")
-        describe_pivot(frame, path, self.say)
-        if self.r["torso"]:
+        if self.r["pelvis"]:
+            describe_pivot(frame, path, self.say)
+        self.rough = bool(self.r["torso"] and (d.get("torso_rough") or frame.torso_rotation is None))
+        if self.rough:
+            self.say(ROUGH_TORSO)
+        elif self.r["torso"]:
             describe_torso(frame, path, self.say)
         det = dict(DETECTOR[self.top["ball"]])
         det["line_tol"] = max(det["line_tol"], 4.0 * self.top["noise"])
@@ -191,7 +200,8 @@ class Robot:
         else:
             body, q, h = self.pose
             T = config.table()["table"]
-            s.append(f"{body} at ({q[0]:+.2f}, {q[1]:+.2f}, {q[2]:.2f}) m, heading {h:+.0f} deg")
+            s.append(f"{body} at ({q[0]:+.2f}, {q[1]:+.2f}, {q[2]:.2f}) m, heading {h:+.0f} deg"
+                     + (" (ROUGH torso mount: do not play yet)" if self.rough and body == "torso" else ""))
             if q[0] > T["near_edge_x"] + T["length"] / 2:
                 s.append("ON THE OTHER SIDE OF THE TABLE: are the two robots' rigid body names swapped?")
         s.append(f"balls coming {p.n_starts}, ended {' '.join(f'{k}:{v}' for k, v in p.ends.items()) or '-'}, samples {self.n_ball}")
@@ -314,7 +324,7 @@ def check(stream, motive, robots, seconds):
         print(f"  {k:16s} tracked in {seen[k] / n0:.0%} of the frames")
     gone = missing_bodies(stream.names(), motive["table"], robots, ("torso", "pelvis"))
     print("every rigid body of the set-up is there" if not gone else "NOT in Motive: " + ", ".join(gone)
-          + " (a pelvis rigid body is needed for `calibrate` only)", flush=True)
+          + " (a pelvis rigid body is optional: `pelvis: \"\"` in the set-up if there are no pelvis stickers)", flush=True)
     return 0 if not gone else 1
 
 
@@ -322,10 +332,12 @@ def calibrate(stream, motive, top, robots, a):
     todo = []
     for r in robots:
         ns = SimpleNamespace(out=r.r["calibration"], marker_height=top["marker_height"], pelvis_pivot=a.pelvis_pivot, keep_pelvis_axes=False,
-                             recalibrate_pelvis=a.recalibrate_pelvis)
+                             recalibrate_pelvis=a.recalibrate_pelvis, recalibrate_torso=a.recalibrate_torso)
         how, kept = pelvis_heading_from(ns, previous=ns.out)
-        r.say("calibrating: stand it at home" + (", STANDING STILL, FACING THE TABLE SQUARELY - its pelvis heading is measured" if how == "measure"
-                                                 else "; its pelvis heading is kept from the previous calibration"))
+        r.say("calibrating: stand it at home" + (
+            ", still, upright, facing the table" if not r.r["pelvis"] else
+            ", STANDING STILL, FACING THE TABLE SQUARELY - its pelvis heading is measured" if how == "measure" else
+            "; its pelvis heading is kept from the previous calibration"))
         todo.append((r, ns, how, kept, []))
     t_say = time.perf_counter()
     for fr, t in stream.frames():
@@ -337,7 +349,7 @@ def calibrate(stream, motive, top, robots, a):
             print(f"  recording: {n} / {a.frames} frames", flush=True)
         if n >= a.frames:
             break
-    gone = missing_bodies(stream.names(), motive["table"], robots, ("pelvis",))
+    gone = missing_bodies(stream.names(), motive["table"], [r for r, _, _, _, got in todo if tracked_share(got, "torso") < 0.5], ("torso", "pelvis"))
     if gone:
         print("NOT in Motive: " + ", ".join(gone) + f" (it has: {', '.join(stream.names()) or 'no rigid body'})", flush=True)
     failed = []
@@ -366,8 +378,9 @@ def run(stream, motive, robots, a):
     if len(robots) < 2:
         print(f"{robots[0].name} only (--robot)", flush=True)
     Keys(robots)
-    print("type " + " / ".join(f"`h {r.number}`" for r in robots) + " + Enter to re-measure a robot's pelvis heading (at home, facing the "
-          "table squarely, before the first ball)", flush=True)
+    if any(r.r["pelvis"] for r in robots):
+        print("type " + " / ".join(f"`h {r.number}`" for r in robots if r.r["pelvis"]) + " + Enter to re-measure a robot's pelvis heading (at "
+              "home, facing the table squarely, before the first ball)", flush=True)
     view = None
     if a.view:
         host, _, port = a.view.rpartition(":")
@@ -404,6 +417,8 @@ def main(argv=None):
     ap.add_argument("--frames", type=int, default=720, help="calibrate: frames to record")
     ap.add_argument("--recalibrate-pelvis", action="store_true", help="calibrate: measure the pelvis heading again instead of keeping the "
                     "previous calibration's (robot standing still at home, facing the table squarely)")
+    ap.add_argument("--recalibrate-torso", action="store_true", help="calibrate: forget the torso mount (the torso's stickers or its rigid "
+                    "body in Motive changed) and start from a rough one; then the toes on the line again")
     ap.add_argument("--pelvis-pivot", type=float, nargs=3, default=None, metavar=("X", "Y", "Z"), help="calibrate, one --robot: the pelvis "
                     "origin seen from Motive's pivot (as in run_perception.py); kept by later calibrations")
     ap.add_argument("--seconds", type=float, default=5.0, help="check: how long to listen")

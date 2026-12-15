@@ -98,8 +98,8 @@ the Motive PC (a USB-Ethernet adapter each is enough) and do not bridge the port
 port and 192.168.123.201 on robot 2's, both robots keep their address: set `player: 192.168.123.164:7780` for both, and `source` to the
 PC's address on that robot's port. This is not tried on Windows yet: check it as in step 5.
 
-**In Motive:** rigid bodies `humanoid_1`, `humanoid_2`, `table` (one sticker on each of the table's four corners) and, for calibrating
-only, `pelvis_1`, `pelvis_2`. The names, addresses and calibration files are in `configs/hardware/two_robots.yaml`.
+**In Motive:** rigid bodies `humanoid_1`, `humanoid_2` (stickers on the torso) and `table` (one sticker on each of the table's four corners).
+No stickers on the pelvis. The names, addresses and calibration files are in `configs/hardware/two_robots.yaml`.
 
 **Install on the Motive PC** (Windows; no WSL, no ROS): Git, Python 3.12, then in a terminal (`git pull` in that folder updates it)
 
@@ -113,14 +113,36 @@ py -3.12 -m pip install numpy pyyaml
 
 ```bash
 python scripts/deploy/run_motive_pc.py check        # 1. the frame rate and every rigid body by name; sends nothing
-python scripts/deploy/run_motive_pc.py calibrate    # 2. both robots at home, still, facing the table, their pelvis bodies tracked
-                                                    #    (--robot robot_1: one robot; --pelvis-pivot X Y Z with it)
-#   3. each robot's torso mount, once. With `run` going, on the robot (shadow swings, away from the table, no ball):
-#        python scripts/run_pingpong.py -c g1_pingpong_real --script-plans <a shot log> --pose-record torso_cal_1.json
-#      copy its RoboJuDo/logs/pingpong/torso_cal_1.json here, then
-python scripts/deploy/torso_calibration.py torso_cal_1.json --frame calibration/robot_1.json --write
+python scripts/deploy/run_motive_pc.py calibrate    # 2. both robots at home, still, upright, facing the table (--robot robot_1: one robot)
+#                                                        3. toes on the line, once per robot: see below
 python scripts/deploy/run_motive_pc.py run          # 4. play (--robot robot_1: one robot)
 ```
+
+**3. Toes on the line** (once per robot, again whenever its torso stickers or its rigid body in Motive change). Motive sees the stickers, not
+the robot's skeleton, so after step 2 the program only knows roughly how the torso sits behind them and says `ROUGH ... do NOT play with it`.
+The robot's own joint angles give the rest while its feet are in a known place:
+
+- Put a straight tape line on the floor, parallel to the table's near edge and **0.40 m** from it. Measure on the floor, from straight below the
+  edge, at both ends of the line. Mark the point where the table's centre line crosses the tape.
+- Place the robot facing the table: **both toe tips touching the line**, both soles flat, feet about straight and 25-30 cm apart, the mark
+  in the middle between them. It can hang in the gantry with limp legs as long as both soles lie flat.
+- With `run` going on the Motive PC, record 20 s **on the robot** (no torque). Stand clear for the first 10 s, then turn its torso slowly
+  left and right by hand without moving the feet (this measures the timing):
+  ```bash
+  python scripts/run_pingpong.py -c g1_pingpong_real --checkpoint $CK --dry-run --pose-body torso --pose-record toes_1.json --max-seconds 20
+  ```
+- Lift the robot, place it on the line again, record `toes_2.json`, then `toes_3.json`. Copy the three files from
+  `RoboJuDo/logs/pingpong/` on the robot to this folder. On the Motive PC, stop `run` and:
+  ```bash
+  python scripts/deploy/torso_calibration.py toes_1.json toes_2.json toes_3.json --toes 0.40 --frame calibration/robot_1.json --write
+  ```
+  It refuses a lifted foot or an impossible distance, says when the recordings do not agree, and prints the `torso_q_age` for
+  `--torso-q-age-ms`. Do not run `calibrate` between the recordings and this command. To check it, start `run` again, record the robot on
+  the line once more and run the command without `--write`: what is left should be about 1 degree and 1 cm.
+
+Expect a heading error of about 1 degree (2-3 in a bad case): a toe 3 mm off the line or a leg encoder 0.3 degrees off is that much.
+Later `calibrate`s (the table moved) keep this result; `calibrate --recalibrate-torso` drops it. With a pelvis rigid body
+(`pelvis: pelvis_1` in the yaml) the older way still works: `docs/deployment.md` in the research folder.
 
 4. `run` refuses to start if the two calibrations are not of the same table. Every 2 s it prints a line per robot: its body tracked, where
    it is, the balls that came at it, and `table MOVED` when the table has moved (then stop and calibrate).
@@ -129,8 +151,6 @@ python scripts/deploy/run_motive_pc.py run          # 4. play (--robot robot_1: 
 
 **On each robot**, the player only (no relay, no perception): `python scripts/run_pingpong.py -c g1_pingpong_real --checkpoint $CK --pose-body torso
 --torso-q-age-ms <from the torso calibration> --log`.
-
-`h 1` + Enter (`h 2`) re-measures that robot's pelvis heading. It works before its first ball and only while its pelvis body is tracked.
 
 ## Testing the policy without a ball
 

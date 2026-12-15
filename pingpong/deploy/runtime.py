@@ -43,6 +43,7 @@ from pingpong.deploy.actor import Actor, JointMap
 from pingpong.deploy.aim_plan import AimPlan, aim_u_record, shot_aim
 from pingpong.deploy.library import SwingLibrary
 from pingpong.deploy.observation import ObsHistory, build_obs, forward_xy, layout, ref_lookahead
+from pingpong.deploy.pelvis_height import LegFK
 from pingpong.deploy.pelvis_track import PelvisTrack
 from pingpong.deploy.perception import END, START, Perception
 from pingpong.deploy.manual_plans import ManualPipeline, racket_report
@@ -52,6 +53,7 @@ from pingpong.deploy.body_fk import BodyFK
 from pingpong.deploy.shot_detector import ShotDetector
 from pingpong.deploy.swing_clock import WAIT, SwingClock
 from pingpong.deploy.table_frame import mat_to_quat_xyzw
+from pingpong.deploy.toe_line import leg_joints
 from pingpong.deploy.torso_pose import TorsoToPelvis
 
 # the robot's aim ranges (RuntimeConfig.aim_range, 2026-12-09): where the planner's random-aim goals are drawn (PlannerCfg
@@ -145,7 +147,8 @@ class RuntimeConfig:
     pose_body: str = "pelvis"
     torso_q_age: float = 0.0  # s: how much older the joint angles handed to observe() are than its `now` (torso only)
     # a file: record every message's torso pose with the waist angles of its capture time (and the pelvis pose when the message has
-    # one) for scripts/deploy/torso_calibration.py; written by close(). Record only: the policy's inputs are unchanged
+    # one), the leg angles and the IMU's gravity for scripts/deploy/torso_calibration.py; written by close(). Record only: the
+    # policy's inputs are unchanged
     pose_record: str | None = None
     pose_record_max: int = 240 * 1800  # rows kept at most
     detector: dict = field(default_factory=dict)  # ShotDetector overrides
@@ -212,6 +215,11 @@ class PingPongRuntime:
         # torso: the torso samples wait here for the waist angles of their capture time; a pose record needs the same angles
         self.torso = TorsoToPelvis(self.lib.joint_names, q_age=c.torso_q_age) if c.pose_body == "torso" else None
         self.pose_rec_conv = (self.torso or TorsoToPelvis(self.lib.joint_names, q_age=c.torso_q_age)) if c.pose_record else None
+        self.pose_rec_legs = None  # a pose record also keeps the leg angles and the IMU's gravity (torso_calibration.py --toes)
+        if c.pose_record:
+            self.pose_rec_legs = leg_joints(LegFK())
+            names = list(self.lib.joint_names)
+            self._rec_leg_idx = np.array([names.index(j) for j in self.pose_rec_legs])
         self.pose_rows = []
         # the observation layout: the run's reference look-ahead (version-1) or none (the 107 / 104 contract, e.g. fix8)
         self.lookahead = [int(k) for k in (cmd.get("ref_lookahead_steps") or [])]
@@ -257,6 +265,7 @@ class PingPongRuntime:
         if self.torso is not None:
             self.torso.reset()
         self._rec_pending = deque()  # pose record: (t, torso pos, R, pelvis pos, R or None) waiting for the waist angles at t
+        self._rec_state = deque()  # pose record: (t, leg angles + gravity) of the latest steps
         self.n_msgs = self.n_pelvis_msgs = 0  # perception messages received, and those with the pose (the stale-pose watchdog's diagnosis)
         self.n_wrong_body = 0  # messages with only the other rigid body (pose_body)
         self._own_body_t = None  # when the last message with this player's rigid body arrived (capture time)
@@ -370,7 +379,7 @@ class PingPongRuntime:
                       f"{self.cfg.pose_body!r}): no pose is used ({self.n_wrong_body} such messages). Run perception and the player with the "
                       "same body", flush=True)
 
-    def _on_joints(self, now, q):
+    def _on_joints(self, now, q, gravity_b=None):
         """The step's joint angles: the torso samples (and the pose record's) they cover become pelvis samples / record rows."""
         if self.torso is not None:
             self.torso.add_q(now, q)
@@ -379,6 +388,14 @@ class PingPongRuntime:
         if self.pose_rec_conv is not None:
             if self.torso is None:
                 self.pose_rec_conv.add_q(now, q)
+            if gravity_b is not None:
+                st, t_q = self._rec_state, float(now) - self.cfg.torso_q_age
+                if st and t_q < st[-1][0] - 0.5:  # the clock went back (a new simulation): start afresh
+                    st.clear()
+                if not st or t_q > st[-1][0] + 1e-9:
+                    st.append((t_q, np.concatenate([np.asarray(q, float)[self._rec_leg_idx], np.asarray(gravity_b, float)])))
+                while len(st) > 2 and st[1][0] < t_q - 1.0:
+                    st.popleft()
             keep = deque()
             for r in self._rec_pending:
                 w = self.pose_rec_conv.waist_at(r[0])
@@ -388,18 +405,31 @@ class PingPongRuntime:
                 row = [round(r[0], 6)] + [round(float(v), 6) for v in w] + [round(float(v), 6) for v in r[1]]
                 row += [round(float(v), 7) for v in mat_to_quat_xyzw(r[2])]
                 row += [None] * 7 if r[3] is None else [round(float(v), 6) for v in r[3]] + [round(float(v), 7) for v in mat_to_quat_xyzw(r[4])]
-                self.pose_rows.append(row)
+                self.pose_rows.append(row + self._rec_state_at(r[0]))
             self._rec_pending = keep
 
+    def _rec_state_at(self, t):
+        """The leg angles and the gravity direction at time t, between the steps around it (as the waist angles); nulls without them."""
+        st = self._rec_state
+        if not st:
+            return [None] * (len(self.pose_rec_legs) + 3)
+        i = next((k for k in range(len(st) - 1, -1, -1) if st[k][0] <= t), 0)
+        (ta, a), (tb, b) = st[i], st[min(i + 1, len(st) - 1)]
+        u = 0.0 if tb <= ta else min(max((t - ta) / (tb - ta), 0.0), 1.0)
+        return [round(float(v), 6) for v in a + u * (b - a)]
+
     def write_pose_record(self):
-        """The pose record (cfg.pose_record) as JSON: rows of t, waist angles, torso pose, pelvis pose (null when not seen)."""
+        """The pose record (cfg.pose_record) as JSON: rows of t, waist angles, torso pose, pelvis pose (null when not seen), leg angles,
+        gravity direction in the pelvis axes."""
         if not self.cfg.pose_record or not self.pose_rows:
             return
         conv = self.pose_rec_conv
         out = dict(fields=["t"] + list(conv.waist) + ["torso_x", "torso_y", "torso_z", "torso_qx", "torso_qy", "torso_qz", "torso_qw",
-                                                       "pelvis_x", "pelvis_y", "pelvis_z", "pelvis_qx", "pelvis_qy", "pelvis_qz", "pelvis_qw"],
-                   waist=list(conv.waist), pose_body=self.cfg.pose_body, torso_q_age=self.cfg.torso_q_age, frame="table",
-                   note="torso pose as perception sent it (its torso mount applied); waist angles interpolated to the capture time",
+                                                       "pelvis_x", "pelvis_y", "pelvis_z", "pelvis_qx", "pelvis_qy", "pelvis_qz", "pelvis_qw"]
+                   + self.pose_rec_legs + ["gravity_x", "gravity_y", "gravity_z"],
+                   waist=list(conv.waist), legs=self.pose_rec_legs, pose_body=self.cfg.pose_body, torso_q_age=self.cfg.torso_q_age, frame="table",
+                   note="torso pose as perception sent it (its torso mount applied); joint angles and gravity (pelvis axes) interpolated to the "
+                        "capture time",
                    rows=self.pose_rows)
         with open(self.cfg.pose_record, "w") as f:
             json.dump(out, f)
@@ -461,7 +491,7 @@ class PingPongRuntime:
         order; ang_vel_b: the pelvis angular velocity and gravity_b: the gravity direction, both in the pelvis frame (the IMU).
         Returns (obs, info); obs is None while no pelvis pose has arrived."""
         events = []
-        self._on_joints(now, q)  # (torso: this step's angles turn the waiting torso samples into pelvis samples)
+        self._on_joints(now, q, gravity_b)  # (torso: this step's angles turn the waiting torso samples into pelvis samples)
         if self.cfg.script_plans:
             self._script_tick(now)
         elif self.cfg.manual_port:

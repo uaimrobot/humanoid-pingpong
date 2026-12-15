@@ -41,6 +41,7 @@ stickered ball how many markers made each ball sample.
 """
 
 import argparse
+import dataclasses
 import json
 import queue
 import sys
@@ -86,6 +87,11 @@ def previous_calibration(path):
         return json.load(open(path))
     except (OSError, ValueError):
         return {}
+
+
+TORSO_LINK_Z = 0.83  # m: torso_link's origin above the floor, the robot standing at home (pelvis 0.79 + 0.04)
+ROUGH_TORSO = ("torso: ROUGH mount (taken as if the robot stood perfectly straight and square): do NOT play with it. Next: the toes on the line, "
+               "scripts/deploy/torso_calibration.py --toes")
 
 
 def pelvis_pivot_from(a, previous=None):
@@ -194,11 +200,27 @@ def keep_torso_mount(frame, previous):
     """A table calibration keeps the torso rigid body's mount (torso_calibration.py) of the previous calibration file: it is the
     rigid body's place on the robot, not the table's."""
     d = previous_calibration(previous)
-    if d.get("torso_rotation") is not None:
+    if d.get("torso_rotation") is not None and not d.get("torso_rough"):
         frame.torso_rotation = np.asarray(d["torso_rotation"], float)
         frame.torso_pivot = None if d.get("torso_pivot") is None else np.asarray(d["torso_pivot"], float)
         return True
     return False
+
+
+def tracked_share(frames, what):
+    """The share of the frames in which a rigid body (what: pelvis | torso) was tracked."""
+    return sum(getattr(f, f"{what}_pos", None) is not None for f in frames) / max(len(frames), 1)
+
+
+def rough_torso_mount(frame, frames):
+    """A first torso mount without any pelvis stickers: the robot stands at home upright, its waist straight, facing the table, so torso_link
+    has the table's axes and its usual height. Good to a few degrees and centimetres: enough to record the robot with its toes on a line
+    (torso_calibration.py --toes, which replaces it), not to play."""
+    P, Q = zip(*[frame.pose(f.torso_pos, f.torso_quat) for f in frames if f.torso_pos is not None])
+    U, _, Vt = np.linalg.svd(np.sum(Q, axis=0))
+    R = U @ np.diag([1.0, 1.0, np.sign(np.linalg.det(U @ Vt))]) @ Vt
+    frame.torso_rotation = R.T
+    frame.torso_pivot = np.array([0.0, 0.0, TORSO_LINK_Z - float(np.median(np.array(P)[:, 2]))])
 
 
 def describe_torso(frame, source, say=print):
@@ -224,7 +246,14 @@ def describe_pivot(frame, source, say=print):
 
 def calibrate_frames(frames, a, how, B_kept, say=print):
     """The calibration from recorded frames: the table frame, the pelvis heading (`how`, B_kept: pelvis_heading_from) and what the previous
-    file a.out keeps (pivot, torso mount), described and written to a.out. ValueError when the recording does not allow one."""
+    file a.out keeps (pivot, torso mount), described and written to a.out. ValueError when the recording does not allow one.
+    Without a pelvis rigid body (no pelvis stickers) the torso tells the near edge from the far one, and the torso mount is the previous
+    file's or, without one (or with a.recalibrate_torso), a rough one to record torso_calibration.py --toes with."""
+    if tracked_share(frames, "pelvis") < 0.5 <= tracked_share(frames, "torso"):
+        return calibrate_torso_only(frames, a, B_kept, say)
+    if not any(tracked_share(frames, k) >= 0.5 for k in ("pelvis", "torso")):
+        raise ValueError(f"the robot is not tracked (pelvis in {tracked_share(frames, 'pelvis'):.0%}, torso in {tracked_share(frames, 'torso'):.0%} "
+                         "of the frames): it must stand at home, seen by the cameras, to tell the near edge from the far one")
     frame = calibrate(frames, marker_height=a.marker_height, near_edge_x=config.table()["table"]["near_edge_x"],
                       pelvis_heading_zero=how == "measure")
     frame.pelvis_pivot, source = pelvis_pivot_from(a, previous=a.out)
@@ -245,12 +274,33 @@ def calibrate_frames(frames, a, how, B_kept, say=print):
     describe_pivot(frame, source, say)
     if keep_torso_mount(frame, a.out):
         describe_torso(frame, f"the previous calibration {a.out} (kept)", say)
+    return save_calibration(frame, frames, a.out, rows, bad, say)
+
+
+def calibrate_torso_only(frames, a, B_kept, say=print):
+    """calibrate_frames() without a pelvis rigid body."""
+    frame = calibrate([dataclasses.replace(f, pelvis_pos=f.torso_pos, pelvis_quat=f.torso_quat) for f in frames], marker_height=a.marker_height,
+                      near_edge_x=config.table()["table"]["near_edge_x"])
+    frame.pelvis_rotation, frame.pelvis_pivot = B_kept, pelvis_pivot_from(a, previous=a.out)[0]  # (unused without pelvis stickers; kept)
+    rows, bad = frame.report(config.table()["table"])
+    say(f"table frame: {frame.describe()}; the robot's end of the table told by its torso (no pelvis rigid body)")
+    rough = getattr(a, "recalibrate_torso", False) or not keep_torso_mount(frame, a.out)
+    if rough:
+        rough_torso_mount(frame, frames)
+        say(ROUGH_TORSO, flush=True)
+    else:
+        describe_torso(frame, f"the previous calibration {a.out} (kept; --recalibrate-torso if its stickers or its rigid body in Motive "
+                       "changed)", say)
+    return save_calibration(frame, frames, a.out, rows, bad, say, **({"torso_rough": True} if rough else {}))
+
+
+def save_calibration(frame, frames, out, rows, bad, say=print, **more):
     for k, (m, c) in rows.items():
         say(f"  {k:7s} measured {m:.3f} m, table.yaml {c:.3f} m" + ("   <-- OFF by more than 1 cm: check table.yaml" if k in bad else ""))
-    out = Path(a.out)
+    out = Path(out)
     out.parent.mkdir(parents=True, exist_ok=True)
     with open(out, "w") as f:
-        json.dump({**frame.as_dict(), "recorded": time.strftime("%Y-%m-%d %H:%M:%S"), "n_frames": len(frames)}, f, indent=1)
+        json.dump({**frame.as_dict(), "recorded": time.strftime("%Y-%m-%d %H:%M:%S"), "n_frames": len(frames), **more}, f, indent=1)
     say(f"-> {out}", flush=True)
     return frame
 
@@ -284,6 +334,8 @@ def main():
                     "(default: the heading correction of the previous calibration, measured once with the robot facing the table)")
     ap.add_argument("--recalibrate-pelvis", action="store_true", help="calibrate: measure the pelvis heading again (robot standing still "
                     "at home, facing the table squarely) instead of keeping the previous calibration's")
+    ap.add_argument("--recalibrate-torso", action="store_true", help="calibrate, no pelvis rigid body: forget the previous file's torso mount (the "
+                    "stickers or the rigid body in Motive changed) and start from a rough one; then torso_calibration.py --toes")
     ap.add_argument("--pelvis-pivot", type=float, nargs=3, default=None, metavar=("X", "Y", "Z"),
                     help="the pelvis origin seen from Motive's pivot of the pelvis rigid body, pelvis axes, m (run_pingpong.py prints it); "
                     "saved with the calibration and kept by later ones; 0 0 0 clears it")
@@ -332,6 +384,8 @@ def main():
             frame.pelvis_pivot = np.array(a.pelvis_pivot, float)
         describe_pivot(frame, "--pelvis-pivot" if a.pelvis_pivot is not None else a.table_frame)
         describe_torso(frame, a.table_frame)
+        if previous_calibration(a.table_frame).get("torso_rough"):
+            print(ROUGH_TORSO, flush=True)
     det = dict(DETECTOR[a.ball])
     det["line_tol"] = max(det["line_tol"], 4.0 * a.noise)
     if a.ball_prior != "off" and a.ball != "stickers":

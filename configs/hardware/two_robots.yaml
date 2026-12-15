@@ -10,14 +10,14 @@ marker_height: 0.0         # m, the corner stickers' centres above the table top
 robots:
   robot_1:
     torso: humanoid_1
-    pelvis: pelvis_1       # only for calibrating (with the robot at its end of the table); off during play
+    pelvis: ""             # no pelvis stickers (docs: "Two robots, one Motive PC"); or the name of a pelvis rigid body to calibrate with
     player: 192.168.123.164:7780     # the robot computer that runs run_pingpong.py
     source: 192.168.123.200          # this PC's own address on the cable to that robot ("" = the system chooses). It tells the two
                                      # robots apart: both have the factory address, each on its own network port of this PC
     calibration: calibration/robot_1.json
   robot_2:
     torso: humanoid_2
-    pelvis: pelvis_2
+    pelvis: ""
     player: 192.168.123.164:7780
     source: 192.168.123.201
     calibration: calibration/robot_2.json
