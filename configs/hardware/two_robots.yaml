@@ -1,0 +1,23 @@
+# The lab's two-robot set-up, read by scripts/deploy/run_motive_pc.py on the Motive PC. The names are the rigid bodies' names in Motive.
+motive:
+  server: 192.168.123.200  # the address chosen in Motive > Streaming > Local Interface, in both lines (127.0.0.1 if that is "loopback")
+  client: 192.168.123.200
+  up: z                    # Motive > Streaming > Up Axis
+  table: table             # one rigid body, a sticker on each of the table's four corners
+ball: stickers             # stickers (dot stickers) | covered (one marker)
+marker_height: 0.0         # m, the corner stickers' centres above the table top
+
+robots:
+  robot_1:
+    torso: humanoid_1
+    pelvis: pelvis_1       # only for calibrating (with the robot at its end of the table); off during play
+    player: 192.168.123.164:7780     # the robot computer that runs run_pingpong.py
+    source: 192.168.123.200          # this PC's own address on the cable to that robot ("" = the system chooses). It tells the two
+                                     # robots apart: both have the factory address, each on its own network port of this PC
+    calibration: calibration/robot_1.json
+  robot_2:
+    torso: humanoid_2
+    pelvis: pelvis_2
+    player: 192.168.123.164:7780
+    source: 192.168.123.201
+    calibration: calibration/robot_2.json

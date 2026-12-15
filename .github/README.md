@@ -1,5 +1,23 @@
 # G1 table tennis: robot deployment (pingpong side)
 
+> **Branch `version-1`** (2026-12-06): the deployment files of version-1, the full retrain. Its robot candidate (2026-12-07) is a
+> **fine-tune of the stage-5 policy** (s5C-11 @29499, RoboJuDo `assets/motions/g1/pingpong_play_v1_s5_crouch/model_29499.pt`): the
+> longest self-rallies in simulation so far, and it never reached the player's 40 degree tilt stop (peak max 32 degrees over
+> 3 x 128 balls, about 2 degrees more than its fallback: watch the tilt). Its fallback is the stage-5 "rally" policy it was trained
+> from (s5R-11 @26500, `pingpong_play_v1_s5/model_26500.pt`); before that, the pelvis-tilt policy (`pingpong_play_v1_tilt/model_24499.pt`).
+> **Neither has been tried on the real robot yet.** RoboJuDo's default policy is still fix8, so every player command below
+> takes `--checkpoint $CK`. Branch `main` is version-0 (fix8); keep its checkout as the fallback. Version-0's swing library and
+> tables are here too, so fix8 also runs from this checkout (without `--checkpoint`), with the paddle size from its spec
+> (blade centre 212 mm from the mount instead of 218 mm).
+> **Re-plane is on by default on this branch** (`RuntimeConfig.replane_max` = 0.10 m). When a late re-plan finds no valid crossing
+> at the committed strike plane, the planner may move the plane and the station forward or back by up to 0.10 m. In simulated
+> self-rallies it cut stale-plan balls from 4–6 % to 1–2 % and gave +1.5 returns per rally, with no cost on launcher balls.
+> Untested on the robot: the player's `--replane-max 0` turns it off.
+> **The inside-step preference is on by default too** (`RuntimeConfig.inside_step_pref` = 0.3 m). A plan that needs a sideways step of
+> more than 0.3 m toward the body (a forehand stepping left) is used only when no other stroke at any forward or back step needs less;
+> usually a backhand push or drive with a forward step instead. In simulated self-rallies those forehands returned 30–56 %, and the
+> preference gave +2.4 returns per rally on top of re-plane. Untested on the robot: the player's `--inside-step-pref 0` turns it off.
+
 The Unitree G1 plays table tennis with a policy trained in simulation. A run is three programs that talk over UDP:
 
 ```
@@ -21,23 +39,25 @@ This repo holds only what the robot needs. Training, simulation and evaluation c
 |---|---|
 | `pingpong/deploy/` | the player's runtime, swing clock, ball pipeline, perception, mocap, calibration, manual planner (`manual_plans.py`), shadow swings (`script_plans.py`) |
 | `pingpong/planner/`, `pingpong/ball/`, `pingpong/robot/` | ball estimator and planner, ball physics, motor model |
-| `scripts/deploy/` | relay, perception, and the analysis tools below |
+| `scripts/deploy/` | relay, perception, both for two robots on the Motive PC (`run_motive_pc.py`), and the analysis tools below |
 | `configs/hardware/` | table, ball, paddle and robot parts |
-| `data/` | the swing library and the planner table the policy was trained on |
+| `data/` | the swing libraries and planner tables the policies were trained on: version-1 `swings_v1.npz` + `targets_v1_aim_mixspin_mixe_r.npz` (+ `targets_v1_s5_rally.npz`, `targets_v1_s5_land.npz`, and `aim_calib/aim_mlp_s5L_31000.json`: model_31000's learned aim correction, `--aim-correction`); fix8 `swings_mix.npz` + `targets_mixfix_aim_mixspin*.npz` |
 | `assets/mjcf/` | the G1 model with the paddle (forward kinematics of the paddle face) |
 | `calibration/` | **not in git.** Perception writes `table_frame.json` here: the table, the pelvis heading and the pivot, specific to this robot and day |
 
 ## Install on the robot
 
 ```bash
-git clone https://github.com/uaimrobot/humanoid-pingpong.git ~/humanoid-pingpong
-export PINGPONG_ROOT=~/humanoid-pingpong        # in every terminal; also in ~/.bashrc
+git clone -b version-1 https://github.com/uaimrobot/humanoid-pingpong.git ~/humanoid-pingpong-v1   # next to version-0's checkout
+mkdir -p ~/humanoid-pingpong-v1/calibration && cp ~/humanoid-pingpong/calibration/table_frame.json ~/humanoid-pingpong-v1/calibration/   # or calibrate again (--calibrate-first)
+export PINGPONG_ROOT=~/humanoid-pingpong-v1     # in every terminal (relay, perception, player); back to ~/humanoid-pingpong for fix8
+CK=assets/motions/g1/pingpong_play_v1_s5_crouch/model_29499.pt   # in the player's terminal (RoboJuDo folder); fallback: pingpong_play_v1_s5/model_26500.pt
 ```
 
 - **Player:** RoboJuDo's `robojudo` environment plus `numba`. The first run compiles the numba kernels (about a minute).
 - **Relay and perception:** Python 3.8 with numpy and PyYAML. `conda env create -f scripts/deploy/g1_perception_env.yml`, then `conda activate pingpong_perception`.
-- **The policy** is in RoboJuDo: `assets/motions/g1/pingpong_play/model_16500.pt`.
-- **Update:** `git pull`.
+- **The policy** is in RoboJuDo: version-1 `assets/motions/g1/pingpong_play_v1_s5_crouch/model_29499.pt` (`--checkpoint $CK`; fallback `pingpong_play_v1_s5/model_26500.pt`, then `pingpong_play_v1_tilt/model_24499.pt`); the default without `--checkpoint` is fix8, `assets/motions/g1/pingpong_play_fix8/model_16000.pt`. A version-1 policy needs this branch: with version-0's checkout it cannot load.
+- **Update:** `git pull` (in `~/humanoid-pingpong-v1`).
 
 ## Run (each in its own terminal, with `PINGPONG_ROOT` set)
 
@@ -51,19 +71,72 @@ python scripts/deploy/run_perception.py run --calibrate-first    # first time, o
 python scripts/deploy/run_perception.py run                      # later: uses calibration/table_frame.json
 
 # 3. player (RoboJuDo folder)
-python scripts/run_pingpong.py -c g1_pingpong_real --dry-run     # no torque: check the pelvis pose and the timings
-python scripts/run_pingpong.py -c g1_pingpong_real --log         # the robot; the log goes to RoboJuDo/logs/pingpong/ (simulation: logs/pingpong-sim/)
+python scripts/run_pingpong.py -c g1_pingpong_real --checkpoint $CK --dry-run     # no torque: check the pelvis pose and the timings
+python scripts/run_pingpong.py -c g1_pingpong_real --checkpoint $CK --log         # the robot; the log goes to RoboJuDo/logs/pingpong/ (simulation: logs/pingpong-sim/)
 ```
 
 **The heading must be within 2 degrees** (10 degrees loses half the returns). With the robot standing still at home, squarely facing the table, and BEFORE THE FIRST BALL, type `h` + Enter in perception's terminal.
 
 **Stops:** remote **A**, **Select** or **Start**, or Ctrl-C in the player. Every stop makes the legs go limp, so the rope must be able to hold the robot. After a stop the player holds the robot until a second Ctrl-C ends the program (the motors are then released); with `--log` the record is written at the stop and again at the end.
 
+## Two robots, one Motive PC (2026-12-15; tested with a simulated Motive only)
+
+For a rally between two robots, the Motive PC runs **one program** in place of both robots' relay and perception. Each robot runs only its player.
+
+```
+Motive --> run_motive_pc.py (the Motive PC) --UDP 7780--> robot 1: run_pingpong.py --> G1
+                                            --UDP 7780--> robot 2: run_pingpong.py --> G1
+```
+
+Each robot gets its own stream in its own table frame (origin at its end, x toward the opponent), so a ball counts as incoming only for
+the robot that has to return it. The planner, the policy and the torso -> pelvis step stay on the robot: that step needs the robot's own
+waist angles at the moment of the frame.
+
+**Network: never both robots on one switch.** Both G1s leave the factory with the same addresses (192.168.123.161 and .164), and motor
+commands travel on that network: on a shared switch one robot's commands could reach the other. Give each robot its own network port on
+the Motive PC (a USB-Ethernet adapter each is enough) and do not bridge the ports in Windows. With the PC at 192.168.123.200 on robot 1's
+port and 192.168.123.201 on robot 2's, both robots keep their address: set `player: 192.168.123.164:7780` for both, and `source` to the
+PC's address on that robot's port. This is not tried on Windows yet: check it as in step 5.
+
+**In Motive:** rigid bodies `humanoid_1`, `humanoid_2`, `table` (one sticker on each of the table's four corners) and, for calibrating
+only, `pelvis_1`, `pelvis_2`. The names, addresses and calibration files are in `configs/hardware/two_robots.yaml`.
+
+**Install on the Motive PC** (Windows; no WSL, no ROS): Git, Python 3.12, then in a terminal (`git pull` in that folder updates it)
+
+```
+git clone -b version-1 https://github.com/uaimrobot/humanoid-pingpong.git
+cd humanoid-pingpong
+py -3.12 -m pip install numpy pyyaml
+```
+
+**On the Motive PC** (write `py -3.12` for `python` on Windows):
+
+```bash
+python scripts/deploy/run_motive_pc.py check        # 1. the frame rate and every rigid body by name; sends nothing
+python scripts/deploy/run_motive_pc.py calibrate    # 2. both robots at home, still, facing the table, their pelvis bodies tracked
+                                                    #    (--robot robot_1: one robot; --pelvis-pivot X Y Z with it)
+#   3. each robot's torso mount, once. With `run` going, on the robot (shadow swings, away from the table, no ball):
+#        python scripts/run_pingpong.py -c g1_pingpong_real --script-plans <a shot log> --pose-record torso_cal_1.json
+#      copy its RoboJuDo/logs/pingpong/torso_cal_1.json here, then
+python scripts/deploy/torso_calibration.py torso_cal_1.json --frame calibration/robot_1.json --write
+python scripts/deploy/run_motive_pc.py run          # 4. play (--robot robot_1: one robot)
+```
+
+4. `run` refuses to start if the two calibrations are not of the same table. Every 2 s it prints a line per robot: its body tracked, where
+   it is, the balls that came at it, and `table MOVED` when the table has moved (then stop and calibrate).
+5. **Before any torque**, start both players with `--dry-run` and move one robot by hand. Only that robot's line and only that player's
+   pose may change. If the other one changes, the addresses or the rigid body names are swapped.
+
+**On each robot**, the player only (no relay, no perception): `python scripts/run_pingpong.py -c g1_pingpong_real --checkpoint $CK --pose-body torso
+--torso-q-age-ms <from the torso calibration> --log`.
+
+`h 1` + Enter (`h 2`) re-measures that robot's pelvis heading. It works before its first ball and only while its pelvis body is tracked.
+
 ## Testing the policy without a ball
 
 **You as the planner** (live). The player takes swings typed in a console:
 ```bash
-python scripts/run_pingpong.py -c g1_pingpong_real --manual --log     # RoboJuDo folder
+python scripts/run_pingpong.py -c g1_pingpong_real --checkpoint $CK --manual --log     # RoboJuDo folder
 python scripts/deploy/planner_console.py                              # here, another terminal
 ```
 ```
@@ -77,7 +150,7 @@ Targets outside the planner's limits are refused with the reason. After each swi
 
 **Shadow swings** replay a recorded session's plans, with no ball:
 ```bash
-python scripts/run_pingpong.py -c g1_pingpong_real --script-plans shots_1751.json --log
+python scripts/run_pingpong.py -c g1_pingpong_real --checkpoint $CK --script-plans shots_1751.json --log
 ```
 
 ## Analysis (any computer with this repo)

@@ -34,6 +34,11 @@ tracked models changed, and every few seconds (so renames in Motive show up).
 pingpong copy (scripts/deploy/natnet_relay.py uses it): the lab's client as it was given, plus one addition - Frame keeps the
 three camera timestamps of the frame's suffix (stamp_mid_exposure, stamp_data_received, stamp_transmit: Motive's high-resolution
 clock ticks), from which the relay takes the frame's latency.
+2026-12-15, Motive 3.1 - 3.5 (NatNet 4.1 - 4.5; the lab's Motive is now Tracker 3.5.1): from 4.1 every section of a frame carries its size
+in bytes, an assets section sits before the labeled markers, 4.5 adds IMU / GPIO sections and the suffix has a precision timestamp;
+from 4.2 a rigid body's description has a rotation. Motive 3.5 can announce 4.5 and still send the layout without sizes (HOPE's
+finding), so from 4.1 both layouts are tried and the one that accounts for the whole packet is taken. Motive 3.1+ answers a request
+for the model definitions only when it names the description types.
 """
 from __future__ import annotations
 
@@ -54,6 +59,9 @@ NAT_FRAMEOFDATA = 7
 NAT_MESSAGESTRING = 8
 NAT_DISCONNECT = 9
 NAT_KEEPALIVE = 10
+
+# The description types asked for (Motive 3.1+ needs them in the request): bit 0 marker sets, bit 1 rigid bodies
+MODELDEF_TYPES = 0x3
 
 # Data description types inside a NAT_MODELDEF packet
 DESC_MARKERSET = 0
@@ -196,16 +204,98 @@ def _rigid_body(r: _Reader) -> RigidBody:
     )
 
 
+def _labeled_marker(r: _Reader) -> Marker:
+    v = r.unpack("iffffhf")  # id, pos xyz, size, params, residual
+    return Marker(id=v[0], pos=(v[1], v[2], v[3]), size=v[4], params=v[5], residual=v[6])
+
+
 def parse_frame(payload: bytes, version: Tuple[int, int] = (4, 0)) -> Frame:
     """Decode a NAT_FRAMEOFDATA payload (the bytes after the 4-byte header).
 
-    Supports NatNet 3.0 and newer (Motive 2.x / 3.x). Raises ValueError or
+    Supports NatNet 3.0 - 4.5 (Motive 2.x / 3.x). Raises ValueError or
     struct.error if the marker section of the packet is malformed.
+
+    From 4.1 on the sections carry their sizes; a packet that does not add up
+    that way is read in the layout without sizes, and is refused if that does
+    not account for the whole packet either.
     """
     if version[0] < 3:
         raise NotImplementedError(
             "NatNet %d.%d is not supported (3.0 or newer required)" % tuple(version[:2])
         )
+    if tuple(version[:2]) < (4, 1):
+        return _parse_frame_unsized(payload)
+    sized, error = None, None
+    try:
+        sized = _parse_frame_sized(payload)
+        if sized.complete:
+            return sized
+    except (struct.error, ValueError) as e:
+        error = e
+    try:
+        frame = _parse_frame_unsized(payload)
+        if frame.complete:
+            return frame
+    except (struct.error, ValueError):
+        pass
+    if sized is not None:
+        return sized  # rigid bodies and markers are inside their own sections: good, only the end of the packet is not
+    raise ValueError("NatNet %d.%d frame not understood (%s)" % (version[0], version[1], error))
+
+
+# NatNet 4.1+: time code (8 bytes), timestamp (8), three camera timestamps (24), precision timestamp (8), params (2), end of data (4)
+_SUFFIX_4_1 = struct.Struct("<IIdQQQIIhi")
+
+
+def _parse_frame_sized(payload: bytes) -> Frame:
+    """NatNet 4.1+: every section is its item count, its size in bytes, its data."""
+    r = _Reader(payload)
+    frame = Frame(number=r.i32())
+
+    def section() -> Tuple[int, _Reader]:
+        n = r.count()
+        size = r.i32()
+        if size < 0 or r.off + size > len(payload):
+            raise ValueError("implausible section size %d" % size)
+        body = _Reader(payload[r.off:r.off + size])
+        r.off += size
+        return n, body
+
+    n, b = section()  # marker sets
+    for _ in range(n):
+        name = b.cstr()
+        frame.marker_sets[name] = [b.unpack("fff") for _ in range(b.count())]
+    n, b = section()
+    frame.other_markers = [b.unpack("fff") for _ in range(n)]
+    n, b = section()
+    frame.rigid_bodies = [_rigid_body(b) for _ in range(n)]
+    section()  # skeletons
+    section()  # assets (trained markersets)
+    n, b = section()
+    frame.markers = [_labeled_marker(b) for _ in range(n)]
+
+    # Force plates, devices, then whatever newer versions add (4.5: IMU, GPIO): up to the suffix, which is at the packet's end.
+    end = len(payload) - _SUFFIX_4_1.size
+    if end < r.off:
+        raise ValueError("frame too short")
+    try:
+        while r.off < end:
+            section()
+        walked = r.off == end
+    except (struct.error, ValueError):
+        walked = False
+    v = _SUFFIX_4_1.unpack_from(payload, end)
+    if v[9] == 0:  # the end-of-data tag
+        frame.timestamp = v[2]
+        frame.stamp_mid_exposure, frame.stamp_data_received, frame.stamp_transmit = v[3:6]
+        frame.recording = bool(v[8] & 0x01)
+        frame.models_changed = bool(v[8] & 0x02)
+        frame.complete = walked
+    return frame
+
+
+def _parse_frame_unsized(payload: bytes) -> Frame:
+    """NatNet 3.0 - 4.0: the sections one after the other, without sizes."""
     r = _Reader(payload)
     frame = Frame(number=r.i32())
 
@@ -222,11 +312,7 @@ def parse_frame(payload: bytes, version: Tuple[int, int] = (4, 0)) -> Frame:
         for _ in range(r.count()):
             _rigid_body(r)
 
-    for _ in range(r.count()):  # labeled markers
-        v = r.unpack("iffffhf")  # id, pos xyz, size, params, residual
-        frame.markers.append(
-            Marker(id=v[0], pos=(v[1], v[2], v[3]), size=v[4], params=v[5], residual=v[6])
-        )
+    frame.markers = [_labeled_marker(r) for _ in range(r.count())]
 
     # Everything below is not marker data; a mismatch here must not drop the markers.
     try:
@@ -248,59 +334,88 @@ def parse_frame(payload: bytes, version: Tuple[int, int] = (4, 0)) -> Frame:
     return frame
 
 
-def _rigid_body_description(r: _Reader, version: Tuple[int, int]) -> Tuple[int, str]:
-    """Read one rigid body description; return (id, name)."""
+def _rigid_body_description(r: _Reader, names: bool, rotation: bool) -> Tuple[int, str]:
+    """Read one rigid body description; return (id, name). `names`: its markers have names (NatNet 4.0+); `rotation`: the offset
+    from the parent has a rotation (4.2+)."""
     name = r.cstr()
     rb_id, _parent_id = r.unpack("ii")
     r.unpack("fff")  # offset from parent
+    if rotation:
+        r.unpack("ffff")
     n = r.count()  # markers (NatNet 3.0+)
     r.skip(12 * n)  # marker positions, xyz floats
     r.skip(4 * n)  # marker required labels, ints
-    if version[0] >= 4:
+    if names:
         for _ in range(n):
             r.cstr()  # marker names
     return rb_id, name
 
 
-def parse_model_def(
-    payload: bytes, version: Tuple[int, int] = (4, 0), sized: Optional[bool] = None
-) -> Dict[int, str]:
-    """Decode a NAT_MODELDEF payload into {rigid body id: name}.
-
-    `sized`: whether each description is preceded by its size in bytes
-    (NatNet 4.1+). None picks it from `version`. Descriptions after the rigid
-    bodies (force plates, devices, cameras) are skipped when sized, and
-    parsing stops at them otherwise, since only the names are needed here.
-    """
-    if sized is None:
-        sized = version >= (4, 1)
+def _model_def_sized(payload: bytes) -> Dict[int, str]:
+    """NatNet 4.1+: every description has its size, so what newer versions add to it, or add as new types, does not matter: only a
+    rigid body's first fields, its name and id, are read. Raises unless the whole packet adds up."""
     r = _Reader(payload)
     names: Dict[int, str] = {}
     for _ in range(r.count()):
         kind = r.i32()
-        end = None
-        if sized:
-            size = r.count()
-            end = r.off + size
+        size = r.count()
+        body = _Reader(payload[r.off:r.off + size])
+        r.skip(size)
+        if kind == DESC_RIGIDBODY:
+            name = body.cstr()
+            names[body.i32()] = name
+    if r.off != len(payload):
+        raise ValueError("model definitions do not add up")
+    return names
+
+
+def _model_def_unsized(payload: bytes, marker_names: bool, rotation: bool) -> Tuple[Dict[int, str], bool]:
+    """The layout without sizes: ({rigid body id: name}, the whole packet was understood). It stops at the descriptions after the
+    rigid bodies (force plates, devices, cameras): only the names are needed here."""
+    r = _Reader(payload)
+    names: Dict[int, str] = {}
+    for _ in range(r.count()):
+        kind = r.i32()
         if kind == DESC_MARKERSET:
             r.cstr()  # marker set name
             for _ in range(r.count()):
                 r.cstr()  # marker names
         elif kind == DESC_RIGIDBODY:
-            rb_id, name = _rigid_body_description(r, version)
+            rb_id, name = _rigid_body_description(r, marker_names, rotation)
             names[rb_id] = name
         elif kind == DESC_SKELETON:
             r.cstr()  # skeleton name
             r.i32()  # skeleton id
             for _ in range(r.count()):
-                _rigid_body_description(r, version)  # bones; not top-level rigid bodies
-        elif end is None:
-            break  # unknown layout and no size to skip it
-        if end is not None:
-            if kind in (DESC_MARKERSET, DESC_RIGIDBODY, DESC_SKELETON) and r.off != end:
-                raise ValueError("description size mismatch")
-            r.skip(end - r.off)
-    return names
+                _rigid_body_description(r, marker_names, rotation)  # bones; not top-level rigid bodies
+        else:
+            return names, False  # unknown layout and no size to skip it
+    return names, r.off == len(payload)
+
+
+def parse_model_def(payload: bytes, version: Tuple[int, int] = (4, 0)) -> Dict[int, str]:
+    """Decode a NAT_MODELDEF payload into {rigid body id: name}. Raises ValueError if no layout fits.
+
+    The version Motive announces does not settle the layout (Motive 3.5 was seen announcing 4.5 and sending descriptions without
+    sizes and without the rotation), so every layout is tried, the announced version's own first, and the first that accounts for the
+    whole packet is taken; else the first that was read up to a description of another type.
+    """
+    version = tuple(version[:2])
+    plain = [lambda: _model_def_unsized(payload, version[0] >= 4, False), lambda: _model_def_unsized(payload, version[0] >= 4, True)]
+    sized = [lambda: (_model_def_sized(payload), True)]
+    part: Optional[Dict[int, str]] = None
+    for read in (sized + plain if version >= (4, 1) else plain[:1] + sized):
+        try:
+            names, whole = read()
+        except (struct.error, ValueError):
+            continue
+        if whole:
+            return names
+        if part is None:
+            part = names
+    if part is None:
+        raise ValueError("model definitions not understood")
+    return part
 
 
 # --------------------------------------------------------------------------
@@ -318,6 +433,7 @@ class NatNetClient:
         self.client_ip = client_ip  # local address to bind ("" = any)
         self.command_port = command_port
         self.natnet_version: Tuple[int, int] = (4, 0)
+        self.version_known = False  # Motive has said its version
         self.server_name = ""
         self.bad_packets = 0
         self.rigid_body_names: Dict[int, str] = {}  # id -> name, from Motive
@@ -353,8 +469,18 @@ class NatNetClient:
         self._sock.sendto(pkt, (self.server_ip, self.command_port))
 
     def request_model_def(self) -> None:
-        """Ask Motive for its asset descriptions (the reply carries the names)."""
-        self._send(NAT_REQUEST_MODELDEF)
+        """Ask Motive for its asset descriptions (the reply carries the names).
+        Motive 3.1+ stays silent unless the request names the types; older ones
+        take the bare request, which is also sent while no names have come."""
+        new = self._version_for_parsing() >= (4, 1)
+        if new:
+            self._send(NAT_REQUEST_MODELDEF, struct.pack("<I", MODELDEF_TYPES))
+        if not new or not self.rigid_body_names:
+            self._send(NAT_REQUEST_MODELDEF)
+
+    def _version_for_parsing(self) -> Tuple[int, int]:
+        """Until Motive has said its version: 4.1, for which both layouts are tried."""
+        return self.natnet_version if self.version_known else (4, 1)
 
     def _on_server_info(self, payload: bytes) -> None:
         # 256-byte app name, 4 bytes app version, 4 bytes NatNet version
@@ -362,18 +488,15 @@ class NatNetClient:
             return
         self.server_name = payload[:256].split(b"\0", 1)[0].decode("utf-8", "replace")
         self.natnet_version = (payload[260], payload[261])
+        self.version_known = True
         self.request_model_def()  # now the version is known, the reply can be parsed
 
     def _on_model_def(self, payload: bytes) -> None:
-        preferred = self.natnet_version >= (4, 1)
-        for sized in (preferred, not preferred):  # fall back to the other layout
-            try:
-                self.rigid_body_names = parse_model_def(payload, self.natnet_version, sized)
-                return
-            except (struct.error, ValueError):
-                continue
-        self.bad_packets += 1
-        print("could not parse model definitions", file=sys.stderr)
+        try:
+            self.rigid_body_names = parse_model_def(payload, self._version_for_parsing())
+        except (struct.error, ValueError):
+            self.bad_packets += 1
+            print("could not parse model definitions", file=sys.stderr)
 
     def frames(
         self,
@@ -396,7 +519,7 @@ class NatNetClient:
             if now - last_keepalive >= keepalive_every:
                 self._send(NAT_KEEPALIVE)
                 last_keepalive = now
-            if now - last_names >= names_every:
+            if now - last_names >= (names_every if self.rigid_body_names else min(1.0, names_every)):
                 self.request_model_def()
                 last_names = now
             try:
@@ -426,7 +549,7 @@ class NatNetClient:
 
             if msg_id == NAT_FRAMEOFDATA:
                 try:
-                    frame = parse_frame(payload, self.natnet_version)
+                    frame = parse_frame(payload, self._version_for_parsing())
                 except (struct.error, ValueError, NotImplementedError) as e:
                     self.bad_packets += 1
                     if self.bad_packets <= 3:
@@ -484,8 +607,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             for frame in client.frames():
                 if n == 0:
                     print(
-                        "connected to %s (NatNet %d.%d) at %s"
-                        % (client.server_name or "server", *client.natnet_version, args.server),
+                        "connected to %s (NatNet %s) at %s"
+                        % (client.server_name or "server", "%d.%d" % client.natnet_version if client.version_known
+                           else "version not said yet", args.server),
                         file=sys.stderr,
                     )
                 n += 1

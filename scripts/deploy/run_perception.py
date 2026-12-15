@@ -53,7 +53,7 @@ import numpy as np
 ROOT = next((p for p in Path(__file__).resolve().parents if (p / "pingpong" / "__init__.py").exists()), None)
 if ROOT is None:
     sys.exit(f"{Path(__file__).name}: no pingpong/ package folder above {Path(__file__).resolve().parent} - copy pingpong/, "
-             "configs/hardware/ and calibration/ next to scripts/ (the folder layout of pingpong-version-0)")
+             "configs/hardware/ and calibration/ next to scripts/ (the folder layout of this repository)")
 sys.path.insert(0, str(ROOT))
 from pingpong import config  # noqa: E402
 from pingpong.deploy.ball_markers import DETECTOR, BallMarkers  # noqa: E402
@@ -122,14 +122,16 @@ def save_heading(path, B, delta):
 
 class LiveHeading:
     """`h` + Enter while running: record the pelvis for `seconds`, measure the heading (calibration.heading_correction), turn the
-    correction in over `ramp` s (the policy sees its heading change gradually), save it. Perception keeps sending throughout."""
+    correction in over `ramp` s (the policy sees its heading change gradually), save it. Perception keeps sending throughout.
+    keys: a queue that gets the typed commands (run_motive_pc.py: one keyboard for two robots); None: read them from stdin here."""
 
-    def __init__(self, frame, perc, path, seconds=2.0, ramp=1.0):
-        self.frame, self.perc, self.path, self.seconds, self.ramp = frame, perc, path, seconds, ramp
-        self.keys = queue.Queue()
+    def __init__(self, frame, perc, path, seconds=2.0, ramp=1.0, keys=None, tag="[perception]"):
+        self.frame, self.perc, self.path, self.seconds, self.ramp, self.tag = frame, perc, path, seconds, ramp, tag
+        self.keys = queue.Queue() if keys is None else keys
         self.rec = None  # frames being recorded, and when the recording ends
         self.turn = None  # (start rotation, delta deg, start time) while turning the correction in
-        threading.Thread(target=self._read_keys, daemon=True).start()
+        if keys is None:
+            threading.Thread(target=self._read_keys, daemon=True).start()
 
     def _read_keys(self):
         for line in sys.stdin:
@@ -148,29 +150,33 @@ class LiveHeading:
             if k not in ("h", "h!") or self.rec is not None or self.turn is not None:
                 continue
             if self._ball_on():
-                print("[perception] heading NOT re-measured: a ball is on (wait until it is over)", flush=True)
+                print(f"{self.tag} heading NOT re-measured: a ball is on (wait until it is over)", flush=True)
             elif self.perc.n_starts and k != "h!":
-                print(f"[perception] heading NOT re-measured: {self.perc.n_starts} balls have been played, and the robot has probably turned "
+                print(f"{self.tag} heading NOT re-measured: {self.perc.n_starts} balls have been played, and the robot has probably turned "
                       "since it stood up (in simulation ~13 deg after a few balls); measuring now would make that turn its 'facing the table'. "
                       "Re-measure before the first ball, or type h! if the robot faces the table squarely now", flush=True)
             else:
                 self.rec = ([], now + self.seconds, self.perc.n_starts)
-                print(f"[perception] re-measuring the pelvis heading for {self.seconds:g} s: the robot standing still at home, facing the "
+                print(f"{self.tag} re-measuring the pelvis heading for {self.seconds:g} s: the robot standing still at home, facing the "
                       "table squarely", flush=True)
         if self.rec is not None:
             if self.perc.n_starts != self.rec[2]:
                 self.rec = None
-                print("[perception] heading NOT changed: a ball came during the measurement", flush=True)
+                print(f"{self.tag} heading NOT changed: a ball came during the measurement", flush=True)
                 return
             self.rec[0].extend(f for f in frames if f.pelvis_quat is not None)
             if now >= self.rec[1]:
                 got, self.rec = self.rec[0], None
+                if not got and any(getattr(f, "torso_pos", None) is not None for f in frames):
+                    print(f"{self.tag} heading NOT changed: `h` measures the PELVIS rigid body, and only the torso is streamed. A torso "
+                          "rigid body's heading comes from its calibration (scripts/deploy/torso_calibration.py)", flush=True)
+                    return
                 try:
                     B_new, delta, spread = heading_correction(got, self.frame)
                 except ValueError as e:
-                    print(f"[perception] heading NOT changed: {e}", flush=True)
+                    print(f"{self.tag} heading NOT changed: {e}", flush=True)
                     return
-                print(f"[perception] heading correction {delta:+.2f} deg (spread {spread:.2f} deg, {len(got)} frames): turning it in over "
+                print(f"{self.tag} heading correction {delta:+.2f} deg (spread {spread:.2f} deg, {len(got)} frames): turning it in over "
                       f"{self.ramp:g} s", flush=True)
                 self.turn = (self.frame.pelvis_rotation, delta, now)
         if self.turn is not None:
@@ -180,17 +186,73 @@ class LiveHeading:
             if u >= 1.0:
                 self.turn = None
                 ok = save_heading(self.path, self.frame.pelvis_rotation, delta)
-                print(f"[perception] heading corrected by {delta:+.2f} deg" + (f", saved to {self.path}" if ok else
+                print(f"{self.tag} heading corrected by {delta:+.2f} deg" + (f", saved to {self.path}" if ok else
                       f" (NOT saved: no calibration file at {self.path})"), flush=True)
 
 
-def describe_pivot(frame, source):
+def keep_torso_mount(frame, previous):
+    """A table calibration keeps the torso rigid body's mount (torso_calibration.py) of the previous calibration file: it is the
+    rigid body's place on the robot, not the table's."""
+    d = previous_calibration(previous)
+    if d.get("torso_rotation") is not None:
+        frame.torso_rotation = np.asarray(d["torso_rotation"], float)
+        frame.torso_pivot = None if d.get("torso_pivot") is None else np.asarray(d["torso_pivot"], float)
+        return True
+    return False
+
+
+def describe_torso(frame, source, say=print):
+    if frame.torso_rotation is None:
+        say("torso: no torso rigid body mount (a torso rigid body would be taken with Motive's own axes and pivot: run "
+            "scripts/deploy/torso_calibration.py before playing with --pose-body torso)", flush=True)
+    else:
+        B = frame.torso_rotation
+        ang = np.degrees(np.arccos(np.clip((np.trace(B) - 1.0) / 2.0, -1.0, 1.0)))
+        p = frame.torso_pivot if frame.torso_pivot is not None else np.zeros(3)
+        say(f"torso: rigid body mount from {source} ({ang:.1f} deg from Motive's axes, torso_link's origin {np.linalg.norm(p) * 100:.1f} cm "
+            "from its pivot)", flush=True)
+
+
+def describe_pivot(frame, source, say=print):
     if frame.pelvis_pivot is None or not np.any(frame.pelvis_pivot):
-        print("pelvis: no pivot offset (Motive's pivot taken as the pelvis origin; the player logs the legs' check)", flush=True)
+        say("pelvis: no pivot offset (Motive's pivot taken as the pelvis origin; the player logs the legs' check)", flush=True)
     else:
         x, y, z = frame.pelvis_pivot
-        print(f"pelvis: pivot offset ({x:+.3f}, {y:+.3f}, {z:+.3f}) m in the pelvis axes ({source}): the pelvis origin is that far from "
-              "Motive's pivot (--pelvis-pivot 0 0 0 clears it)", flush=True)
+        say(f"pelvis: pivot offset ({x:+.3f}, {y:+.3f}, {z:+.3f}) m in the pelvis axes ({source}): the pelvis origin is that far from "
+            "Motive's pivot (--pelvis-pivot 0 0 0 clears it)", flush=True)
+
+
+def calibrate_frames(frames, a, how, B_kept, say=print):
+    """The calibration from recorded frames: the table frame, the pelvis heading (`how`, B_kept: pelvis_heading_from) and what the previous
+    file a.out keeps (pivot, torso mount), described and written to a.out. ValueError when the recording does not allow one."""
+    frame = calibrate(frames, marker_height=a.marker_height, near_edge_x=config.table()["table"]["near_edge_x"],
+                      pelvis_heading_zero=how == "measure")
+    frame.pelvis_pivot, source = pelvis_pivot_from(a, previous=a.out)
+    rows, bad = frame.report(config.table()["table"])
+    say(f"table frame: {frame.describe()}")
+    if how == "keep":
+        frame.pelvis_rotation = B_kept
+        say(f"pelvis: heading correction {np.degrees(np.arctan2(B_kept[1, 0], B_kept[0, 0])):+.1f} deg kept from the previous calibration "
+            f"{a.out} (--recalibrate-pelvis to measure it again; or `h` + Enter while running)", flush=True)
+    elif frame.pelvis_rotation is not None:
+        if frame.pelvis_axis_turn > 1.0:
+            say(f"pelvis: the rigid body's axes were turned {frame.pelvis_axis_turn:.0f} deg from the pelvis's (swapped or upside down "
+                "in Motive): turned back", flush=True)
+        say(f"pelvis: the rigid body's x axis was at {frame.pelvis_heading_deg:+.1f} deg from the table's x axis (spread "
+            f"{frame.pelvis_heading_spread:.2f} deg, tilt {frame.pelvis_tilt:.1f} deg); corrected so that the robot as it stands now "
+            "faces the table (heading 0)" + ("   <-- the robot moved during the recording: calibrate again"
+                                             if frame.pelvis_heading_spread > 1.0 else ""), flush=True)
+    describe_pivot(frame, source, say)
+    if keep_torso_mount(frame, a.out):
+        describe_torso(frame, f"the previous calibration {a.out} (kept)", say)
+    for k, (m, c) in rows.items():
+        say(f"  {k:7s} measured {m:.3f} m, table.yaml {c:.3f} m" + ("   <-- OFF by more than 1 cm: check table.yaml" if k in bad else ""))
+    out = Path(a.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with open(out, "w") as f:
+        json.dump({**frame.as_dict(), "recorded": time.strftime("%Y-%m-%d %H:%M:%S"), "n_frames": len(frames)}, f, indent=1)
+    say(f"-> {out}", flush=True)
+    return frame
 
 
 def do_calibrate(rx, a):
@@ -202,33 +264,9 @@ def do_calibrate(rx, a):
     if not frames:
         sys.exit(f"no frames on UDP {a.listen}: is the relay (or the simulation) sending?")
     try:
-        frame = calibrate(frames, marker_height=a.marker_height, near_edge_x=config.table()["table"]["near_edge_x"],
-                          pelvis_heading_zero=how == "measure")
+        return calibrate_frames(frames, a, how, B_kept)
     except ValueError as e:
         sys.exit(f"calibration failed: {e}")
-    frame.pelvis_pivot, source = pelvis_pivot_from(a, previous=a.out)
-    rows, bad = frame.report(config.table()["table"])
-    print("table frame:", frame.describe())
-    if how == "keep":
-        frame.pelvis_rotation = B_kept
-        print(f"pelvis: heading correction {np.degrees(np.arctan2(B_kept[1, 0], B_kept[0, 0])):+.1f} deg kept from the previous calibration "
-              f"{a.out} (--recalibrate-pelvis to measure it again; or `h` + Enter while running)", flush=True)
-    elif frame.pelvis_rotation is not None:
-        if frame.pelvis_axis_turn > 1.0:
-            print(f"pelvis: the rigid body's axes were turned {frame.pelvis_axis_turn:.0f} deg from the pelvis's (swapped or upside down "
-                  "in Motive): turned back", flush=True)
-        print(f"pelvis: the rigid body's x axis was at {frame.pelvis_heading_deg:+.1f} deg from the table's x axis (spread "
-              f"{frame.pelvis_heading_spread:.2f} deg, tilt {frame.pelvis_tilt:.1f} deg); corrected so that the robot as it stands now "
-              "faces the table (heading 0)" + ("   <-- the robot moved during the recording: calibrate again"
-                                                 if frame.pelvis_heading_spread > 1.0 else ""), flush=True)
-    describe_pivot(frame, source)
-    for k, (m, c) in rows.items():
-        print(f"  {k:7s} measured {m:.3f} m, table.yaml {c:.3f} m" + ("   <-- OFF by more than 1 cm: check table.yaml" if k in bad else ""))
-    out = Path(a.out)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    json.dump({**frame.as_dict(), "recorded": time.strftime("%Y-%m-%d %H:%M:%S"), "n_frames": len(frames)}, open(out, "w"), indent=1)
-    print(f"-> {out}", flush=True)
-    return frame
 
 
 def main():
@@ -293,6 +331,7 @@ def main():
         if a.pelvis_pivot is not None:
             frame.pelvis_pivot = np.array(a.pelvis_pivot, float)
         describe_pivot(frame, "--pelvis-pivot" if a.pelvis_pivot is not None else a.table_frame)
+        describe_torso(frame, a.table_frame)
     det = dict(DETECTOR[a.ball])
     det["line_tol"] = max(det["line_tol"], 4.0 * a.noise)
     if a.ball_prior != "off" and a.ball != "stickers":
@@ -322,7 +361,8 @@ def main():
     tx = PerceptionSender(host, int(port))
     print(f"perception: sending table-frame messages to {host}:{port}", flush=True)
     t_status, n_last, n_ball, n_pel_last, pel = time.perf_counter(), 0, 0, 0, None
-    n_flip_last = n_mirror_last = 0
+    n_flip_last = n_mirror_last = n_tor_last = 0
+    flip_last = {}
     ages = []  # real time: each pelvis message's age when sent (camera capture -> sent by perception) [s]
     world = None
     try:
@@ -348,7 +388,8 @@ def main():
             now = time.perf_counter()
             if now - t_status >= a.status_every:
                 dt = now - t_status
-                nf, npel = perc.n_frames - n_last, perc.n_pelvis - n_pel_last
+                nf, npel, ntor = perc.n_frames - n_last, perc.n_pelvis - n_pel_last, perc.n_torso - n_tor_last
+                flips = {k: v - flip_last.get(k, 0) for k, v in perc.flipped.items() if v > flip_last.get(k, 0)}
                 p = f"pelvis ({pel[0][0]:+.2f}, {pel[0][1]:+.2f}, {pel[0][2]:.2f}) m, heading {pel[1]:+.0f} deg" if pel else "no pelvis yet"
                 nk = sum(perc.ball_k.values())
                 bk = ("" if a.ball != "stickers" or not nk else "; markers per ball sample " + " ".join(
@@ -356,19 +397,19 @@ def main():
                 tb = ("" if perc.table_offset is None else
                       f"; table {'MOVED ' + format(perc.table_offset * 1000, '.0f') + ' mm: STOP and recalibrate' if perc.table_moved else 'steady (' + format(perc.table_offset * 1000, '.1f') + ' mm)'}")
                 print(f"[perception] {nf / dt:5.0f} frames/s ({'simulation world clock' if world else 'real time'}), pelvis seen "
-                      f"{npel / max(nf, 1):4.0%}; {p}; shots {perc.n_starts}, ends {perc.ends or '-'}; ball samples sent {n_ball}; "
+                      f"{npel / max(nf, 1):4.0%}" + (f", torso seen {ntor / max(nf, 1):4.0%}" if perc.n_torso else "") + f"; {p}; shots {perc.n_starts}, ends {perc.ends or '-'}; ball samples sent {n_ball}; "
                       f"raw gaps {rx.n_gap}{bk}{tb}"
                       + (f"; pelvis age at send p50 {np.median(ages) * 1000:.0f} / max {np.max(ages) * 1000:.0f} ms" if ages else "")
                       + (f"; arrival jitter removed p95 {np.percentile(rx.jitter, 95) * 1000:.1f} ms" if rx.jitter and not world else "")
-                      + (f"; PELVIS UPSIDE DOWN in Motive {perc.n_flipped - n_flip_last} frames (turned back; fix the rigid body)"
-                         if perc.n_flipped > n_flip_last else "")
+                      + "".join(f"; {k.upper()} UPSIDE DOWN in Motive {v} frames (turned back; fix the rigid body: its z axis must point up)"
+                                for k, v in flips.items())
                       + (f"; table reflections dropped {perc.n_mirror - n_mirror_last}" if perc.n_mirror > n_mirror_last else "")
                       + (f"; ball followed through 1-2 stickers {perc.n_weak} frames" if perc.track_weak else "")
                       + (f"; tracker frames {perc.tracker.n_status or '-'}" if perc.tracker is not None else "")
                       + ("" if pub is None else f"; ROS published {pub.n_published}"
                                                          + (f" ({pub.n_errors} errors)" if pub.n_errors else "")), flush=True)
                 t_status, n_last, n_pel_last = now, perc.n_frames, perc.n_pelvis
-                n_flip_last, n_mirror_last = perc.n_flipped, perc.n_mirror
+                n_flip_last, n_mirror_last, n_tor_last, flip_last = perc.n_flipped, perc.n_mirror, perc.n_torso, dict(perc.flipped)
                 ages = []
                 rx.jitter.clear()
     except KeyboardInterrupt:

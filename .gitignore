@@ -1,6 +1,8 @@
 # Robot deployment only: `git add .` takes exactly what the G1 needs to run relay, perception and the player
 # (RoboJuDo's run_pingpong.py with PINGPONG_ROOT pointing here). Everything else - training, simulation, evaluation, logs,
 # checkpoints, the robot's own calibration - is ignored. A new file the robot needs: add a `!` line for it below.
+# Branch version-1: written by pingpong-version-1's scripts/deploy/export_robot_repo.sh (source: scripts/deploy/robot_repo/allow.gitignore
+# there; edit it there, not here). Version-1's swing library and tables (ftT-11's, s5R-11's targets_v1_s5_rally.npz since 2026-12-06, s5L-11's targets_v1_s5_land.npz + model_31000's aim correction data/aim_calib/aim_mlp_s5L_31000.json since 2026-12-08, its late aim correction aim_late_s5L_31000_250.json and the whole-half pair aim_mlp_s5L_31000_wh.json + aim_late_s5L_31000_wh_250.json since 2026-12-09) are added; version-0's stay, so fix8 also runs from this checkout.
 
 # everything off ...
 /*
@@ -47,6 +49,7 @@
 !/configs/hardware/table.yaml
 !/configs/hardware/ball.yaml
 !/configs/hardware/robot_parts.yaml
+!/configs/hardware/two_robots.yaml
 
 !/data/
 /data/*
@@ -55,10 +58,20 @@
 !/data/motions/npz/
 /data/motions/npz/*
 !/data/motions/npz/swings_mix.npz
+!/data/motions/npz/swings_v1.npz
 !/data/planner_tables/
 /data/planner_tables/*
 !/data/planner_tables/targets_mixfix_aim_mixspin.npz
 !/data/planner_tables/targets_mixfix_aim_mixspin_mixe.npz
+!/data/planner_tables/targets_v1_aim_mixspin_mixe_r.npz
+!/data/planner_tables/targets_v1_s5_rally.npz
+!/data/planner_tables/targets_v1_s5_land.npz
+!/data/aim_calib/
+/data/aim_calib/*
+!/data/aim_calib/aim_mlp_s5L_31000.json
+!/data/aim_calib/aim_late_s5L_31000_250.json
+!/data/aim_calib/aim_mlp_s5L_31000_wh.json
+!/data/aim_calib/aim_late_s5L_31000_wh_250.json
 
 !/assets/
 /assets/*
@@ -73,6 +86,8 @@
 !/scripts/deploy/natnet_client.py
 !/scripts/deploy/natnet_relay.py
 !/scripts/deploy/run_perception.py
+!/scripts/deploy/run_motive_pc.py
+!/scripts/deploy/torso_calibration.py
 !/scripts/deploy/pingpong.rviz
 !/scripts/deploy/g1_perception_env.yml
 !/scripts/deploy/analyze_shots.py

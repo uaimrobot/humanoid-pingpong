@@ -7,6 +7,9 @@ Runs on any computer that can reach Motive; simplest on the control PC next to p
 Per frame it sends, in z-up coordinates (Motive streams y-up by default: --up y turns them, the same change of axes for positions
 and orientations; with Motive > Streaming > Up Axis = Z, give --up z):
     pelvis   the rigid body named --pelvis (default "pelvis"): position and quaternion x y z w; none while Motive does not track it
+             ('' = no pelvis rigid body)
+    torso    (2026-12-11) the rigid body named --torso (default '': none), the same way: a rigid body on the torso / head that the
+             table does not hide; the player turns it into the pelvis pose with the waist angles (run_perception.py, pose_body torso)
     table    the markers of the rigid body named --table (default "table"): the labeled markers whose model id is that rigid body's,
              measured ones only (occluded markers are Motive's guess from the rigid body, not measurements); sent apart from the
              unlabeled markers, so they never pass for the ball, and perception watches them for the table moving
@@ -38,7 +41,7 @@ import numpy as np
 ROOT = next((p for p in Path(__file__).resolve().parents if (p / "pingpong" / "__init__.py").exists()), None)
 if ROOT is None:
     sys.exit(f"{Path(__file__).name}: no pingpong/ package folder above {Path(__file__).resolve().parent} - copy pingpong/, "
-             "configs/hardware/ and calibration/ next to scripts/ (the folder layout of pingpong-version-0)")
+             "configs/hardware/ and calibration/ next to scripts/ (the folder layout of this repository)")
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from natnet_client import DEFAULT_COMMAND_PORT, NatNetClient  # noqa: E402
@@ -113,8 +116,10 @@ class ClockCheck:
 class Relay:
     """NatNet frames -> what one raw packet carries (z-up). Kept apart from the socket loop so it can be tested on its own."""
 
-    def __init__(self, pelvis_name="pelvis", table_name="table", up="y", latency=0.012, rate_after=0.5):
-        self.pelvis_name, self.table_name, self.C = pelvis_name, table_name, AXES[up]
+    def __init__(self, pelvis_name="pelvis", table_name="table", up="y", latency=0.012, rate_after=0.5, torso_name=""):
+        self.pelvis_name, self.table_name, self.torso_name, self.C = pelvis_name, table_name, torso_name, AXES[up]
+        self.torso = (None, None)  # the last convert()'s torso rigid body (position, quaternion x y z w; None, None: not tracked)
+        self.n_torso = 0
         self.latency_default, self.rate_after = latency, rate_after
         self.tick_hz = None  # Motive's clock rate, measured
         self._first = None  # (timestamp s, mid-exposure ticks) of the first frame with timestamps
@@ -142,12 +147,18 @@ class Relay:
         C = self.C
         rbs = {rb.name: rb for rb in fr.rigid_bodies if rb.name}
         pos = quat = None
-        pel = rbs.get(self.pelvis_name)
+        pel = rbs.get(self.pelvis_name) if self.pelvis_name else None
         if pel is not None and pel.tracking_valid:
             pos = C @ np.asarray(pel.pos, float)
             q = np.asarray(pel.rot, float)
             quat = np.concatenate([C @ q[:3], q[3:]])  # the same rotation, its axis in the new coordinates
             self.n_pelvis += 1
+        self.torso = (None, None)
+        tor = rbs.get(self.torso_name) if self.torso_name else None
+        if tor is not None and tor.tracking_valid:
+            q = np.asarray(tor.rot, float)
+            self.torso = (C @ np.asarray(tor.pos, float), np.concatenate([C @ q[:3], q[3:]]))
+            self.n_torso += 1
         table = None
         tb = rbs.get(self.table_name) if self.table_name else None
         if tb is not None:
@@ -179,14 +190,15 @@ def main():
     ap.add_argument("--command-port", type=int, default=DEFAULT_COMMAND_PORT)
     ap.add_argument("--to", default="127.0.0.1", help="the perception computer (default %(default)s)")
     ap.add_argument("--port", type=int, default=7770, help="perception's raw port (default %(default)s)")
-    ap.add_argument("--pelvis", default="pelvis", help="the pelvis rigid body's name in Motive")
+    ap.add_argument("--pelvis", default="pelvis", help="the pelvis rigid body's name in Motive ('' = none)")
+    ap.add_argument("--torso", default="", help="the torso rigid body's name in Motive ('' = none, the default; 2026-12-11)")
     ap.add_argument("--table", default="table", help="the table rigid body's name in Motive ('' if the table is not a rigid body)")
     ap.add_argument("--up", choices=["y", "z"], default="y", help="Motive's streaming up axis (default y, Motive's own)")
     ap.add_argument("--latency", type=float, default=0.012, help="s, used until Motive's clock rate is measured")
     ap.add_argument("--status-every", type=float, default=2.0)
     a = ap.parse_args()
     tx = MocapSender(a.to, a.port)
-    relay, clock = Relay(a.pelvis, a.table, a.up, a.latency), ClockCheck()
+    relay, clock = Relay(a.pelvis, a.table, a.up, a.latency, torso_name=a.torso), ClockCheck()
     raw_clock = (lambda: time.clock_gettime(time.CLOCK_MONOTONIC_RAW)) if hasattr(time, "CLOCK_MONOTONIC_RAW") else (lambda: None)
     print(f"natnet_relay: Motive {a.server}:{a.command_port} (unicast, {a.up}-up) -> {a.to}:{a.port}", flush=True)
     t_status, n_last = time.perf_counter(), 0
@@ -205,11 +217,12 @@ def main():
                 if said:
                     print(said, file=sys.stderr, flush=True)
                 t_motive, pos, quat, table, markers, lat = relay.convert(fr)
-                tx.send(t_motive, lat + (time.perf_counter() - t_rx), pos, quat, markers, table_markers=table)
+                tx.send(t_motive, lat + (time.perf_counter() - t_rx), pos, quat, markers, table_markers=table, torso_pos=relay.torso[0],
+                        torso_quat=relay.torso[1])
                 now = time.perf_counter()
                 if now - t_status >= a.status_every:
                     n = relay.n - n_last
-                    for k in ("n_pelvis", "n_table", "n_unlabeled", "lat_sum", "n_default_latency"):
+                    for k in ("n_pelvis", "n_torso", "n_table", "n_unlabeled", "lat_sum", "n_default_latency"):
                         seen[k], v = getattr(relay, k), getattr(relay, k) - seen.get(k, 0)
                         seen["d_" + k] = v
                     names = sorted(rb.name or f"id {rb.id}" for rb in fr.rigid_bodies)
@@ -217,7 +230,9 @@ def main():
                           f"{nn.natnet_version[0]}.{nn.natnet_version[1]}); latency {seen['d_lat_sum'] / max(n, 1) * 1e3:.1f} ms"
                           + (" (the --latency default: Motive's clock not measured yet)" if seen["d_n_default_latency"] else "")
                           + (f"; clock {clock.rate:+.1%}" if clock.rate is not None else "")
-                          + f"; pelvis {seen['d_n_pelvis'] / max(n, 1):.0%}; table markers {seen['d_n_table'] / max(n, 1):.1f}/frame; "
+                          + (f"; pelvis {seen['d_n_pelvis'] / max(n, 1):.0%}" if a.pelvis else "")
+                          + (f"; torso {seen['d_n_torso'] / max(n, 1):.0%}" if a.torso else "")
+                          + f"; table markers {seen['d_n_table'] / max(n, 1):.1f}/frame; "
                           f"unlabeled {seen['d_n_unlabeled'] / max(n, 1):.1f}/frame; rigid bodies {names}; bad packets {nn.bad_packets}",
                           flush=True)
                     t_status, n_last = now, relay.n

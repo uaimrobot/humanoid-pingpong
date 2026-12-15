@@ -7,6 +7,8 @@
 
 A PerceptionMsg holds, all in the table frame and stamped with the capture time:
     pelvis      position and rotation of the pelvis (None when the rigid body is not seen in that frame)
+    torso       (2026-12-11) position and rotation of torso_link from a torso rigid body (None when there is none / it is not seen):
+                the player turns it into the pelvis's with the waist angles (torso_pose.py, RuntimeConfig.pose_body = "torso")
     ball        a sample of the INCOMING ball (None otherwise): the centre of the markers the shot detector follows, from the shot's
                 start (a stickered ball's several markers are one ball: ball_markers.py)
     shot_id     which shot; event START (the shot's first sample: its time is the shot's origin) / END (with the reason: turned = our
@@ -15,8 +17,9 @@ A PerceptionMsg holds, all in the table frame and stamped with the capture time:
 
 The wire format (PPTF, little endian), one datagram per message:
     header  magic "PPTF" | seq u32 | src_seq u32 | t_src f64 | age f32 | flags u8 (bit 0 pelvis, 1 ball, 2 start, 3 end, 4 world clock)
-            | end reason u8 | shot_id u32
+            | end reason u8 | shot_id u32 (flags bit 5: torso)
     pelvis  position 3 x f64, quaternion x y z w 4 x f64 (table frame)       ball  position 3 x f64 (table frame)
+    torso   (last) position 3 x f64, quaternion x y z w 4 x f64 (table frame): a receiver older than it sees no torso
 Timestamps as in mocap.py: on the real robot `age` (capture to send, on the perception computer's clock) and the receiver's arrival
 time; in a simulation `t_src` on the world clock.
 """
@@ -59,10 +62,13 @@ class PerceptionMsg:
     seq: int = 0
     world_clock: bool = False
     t_src: float = 0.0  # the sender's capture time on its own clock (MocapReceiver's ClockMap puts it on this one without jitter)
+    torso_pos: np.ndarray | None = None  # table frame: torso_link
+    torso_R: np.ndarray | None = None  # table frame <- torso_link
 
 
 class Perception:
-    def __init__(self, frame, detector=None, pelvis_mount=None, ball=None, track_weak=False, ball_prior="off", tracker_kw=None):
+    def __init__(self, frame, detector=None, pelvis_mount=None, ball=None, track_weak=False, ball_prior="off", tracker_kw=None,
+                 torso_mount=None):
         """frame: TableFrame; detector: a ShotDetector (default settings otherwise); pelvis_mount: TableFrame.pose()'s pivot_offset /
         body_rotation for a pelvis rigid body whose pivot is not at the pelvis origin; ball: which markers are one ball, and its
         centre: a BallMarkers, or the kind of ball ("covered": one marker, the default; "stickers": dot stickers). track_weak: a
@@ -92,6 +98,9 @@ class Perception:
         self.n_weak = 0  # frames the ball was followed through a weak candidate only (no sample sent)
         # calibrated: the heading with the robot facing the table, the pivot from the legs (TableFrame.pelvis_mount); given ones win
         self.pelvis_mount = {**(frame.pelvis_mount() if hasattr(frame, "pelvis_mount") else {}), **dict(pelvis_mount or {})}
+        # a torso rigid body -> torso_link (TableFrame.torso_mount, scripts/deploy/torso_calibration.py); given ones win
+        self.torso_mount = {**(frame.torso_mount() if hasattr(frame, "torso_mount") else {}), **dict(torso_mount or {})}
+        self.n_torso = 0
         self.shot_id = 0
         self.n_frames = self.n_pelvis = self.n_starts = 0
         self.ends = {}
@@ -108,8 +117,9 @@ class Perception:
             T["near_edge_x"], T["near_edge_x"] + (frame.length or T["length"]), 0.5 * (frame.width or T["width"]), frame.table_height)
         self.n_mirror = 0  # markers dropped as reflections
         # Motive solving the pelvis rigid body upside down (2026-11-02: 16 of 42 balls, a symmetric marker set): turned back
-        self._fwd = None  # the last upright pelvis x axis (table frame)
+        self._fwd = {}  # rigid body -> its last upright x axis (table frame)
         self.n_flipped = 0
+        self.flipped = {}  # rigid body -> its upside-down solves turned back
 
     @property
     def table_moved(self):
@@ -135,19 +145,25 @@ class Perception:
         down, its pivot offset then pushed the pelvis 5 cm down instead of 2.5 cm up and the paddle appeared on the wrong side). The robot
         is never upside down, so an up axis pointing down is such a solve; of the three turns the upright one whose heading is nearest
         the last upright pose's is taken (the pivot offset follows the corrected rotation)."""
-        pos, R = self.frame.pose(p_rb, q_rb, **self.pelvis_mount)
+        return self._upright(p_rb, q_rb, self.pelvis_mount, "pelvis")
+
+    def _upright(self, p_rb, q_rb, mount, key):
+        """A rigid body's pose (table frame) with its mount, an upside-down solve turned back (see _pelvis; the torso is never upside
+        down either)."""
+        pos, R = self.frame.pose(p_rb, q_rb, **mount)
         if R[2, 2] >= 0.0:
-            self._fwd = R[:, 0].copy()
+            self._fwd[key] = R[:, 0].copy()
             return pos, R
         Rrb = quat_xyzw_to_mat(q_rb)
-        fwd = self._fwd if self._fwd is not None else R[:, 0]
+        fwd = self._fwd.get(key, R[:, 0])
         best = None
         for F in (np.diag([1.0, -1.0, -1.0]), np.diag([-1.0, 1.0, -1.0]), np.diag([-1.0, -1.0, 1.0])):
-            c = self.frame.pose(p_rb, mat_to_quat_xyzw(Rrb @ F), **self.pelvis_mount)
-            key = (c[1][2, 2] >= 0.0, c[1][:, 0] @ fwd)
-            if best is None or key > best[0]:
-                best = (key, c)
+            c = self.frame.pose(p_rb, mat_to_quat_xyzw(Rrb @ F), **mount)
+            score = (c[1][2, 2] >= 0.0, c[1][:, 0] @ fwd)
+            if best is None or score > best[0]:
+                best = (score, c)
         self.n_flipped += 1
+        self.flipped[key] = self.flipped.get(key, 0) + 1
         return best[1]
 
     def process(self, f):
@@ -167,6 +183,9 @@ class Perception:
         if f.pelvis_pos is not None:
             own.pelvis_pos, own.pelvis_R = self._pelvis(f.pelvis_pos, f.pelvis_quat)
             self.n_pelvis += 1
+        if getattr(f, "torso_pos", None) is not None:
+            own.torso_pos, own.torso_R = self._upright(f.torso_pos, f.torso_quat, self.torso_mount, "torso")
+            self.n_torso += 1
         lat = f.t_arrival - f.t if f.t_arrival else 0.0
         out = []
         Pt = self._no_mirror(self.frame.point(f.markers)) if len(f.markers) else np.zeros((0, 3))
@@ -218,13 +237,15 @@ class Perception:
 # ---- the wire ---------------------------------------------------------------------------------------------------------------
 def encode_msg(m, seq, age):
     flags = ((1 if m.pelvis_pos is not None else 0) | (2 if m.ball is not None else 0) | (4 if m.event == START else 0)
-             | (8 if m.event == END else 0) | (16 if m.world_clock else 0))
+             | (8 if m.event == END else 0) | (16 if m.world_clock else 0) | (32 if m.torso_pos is not None else 0))
     code = END_REASONS.index(m.end_reason) if m.end_reason in END_REASONS else 0
     b = HEADER.pack(MAGIC, seq & 0xFFFFFFFF, m.src_seq & 0xFFFFFFFF, float(m.t), float(age), flags, code, m.shot_id & 0xFFFFFFFF)
     if m.pelvis_pos is not None:
         b += struct.pack("<3d4d", *np.asarray(m.pelvis_pos, float), *mat_to_quat_xyzw(m.pelvis_R))
     if m.ball is not None:
         b += struct.pack("<3d", *np.asarray(m.ball, float))
+    if m.torso_pos is not None:
+        b += struct.pack("<3d4d", *np.asarray(m.torso_pos, float), *mat_to_quat_xyzw(m.torso_R))
     return b
 
 
@@ -240,6 +261,9 @@ def decode_msg(data, t_arrival):
             m.pelvis_pos, m.pelvis_R, off = np.array(v[:3]), quat_xyzw_to_mat(v[3:]), off + 56
         if flags & 2:
             m.ball, off = np.array(struct.unpack_from("<3d", data, off)), off + 24
+        if flags & 32:
+            v = struct.unpack_from("<3d4d", data, off)
+            m.torso_pos, m.torso_R, off = np.array(v[:3]), quat_xyzw_to_mat(v[3:]), off + 56
     except struct.error:
         return None
     m.event = START if flags & 4 else (END if flags & 8 else 0)
@@ -251,11 +275,14 @@ def decode_msg(data, t_arrival):
 
 
 class PerceptionSender:
-    """Sends PerceptionMsgs; `clock` is the clock their capture times are on (for the age), unused in a simulation (world clock)."""
+    """Sends PerceptionMsgs; `clock` is the clock their capture times are on (for the age), unused in a simulation (world clock). source:
+    this computer's address to send from ("" = any): which network port the messages leave by, on a computer with one per robot."""
 
-    def __init__(self, host="127.0.0.1", port=7780, clock=time.perf_counter):
+    def __init__(self, host="127.0.0.1", port=7780, clock=time.perf_counter, source=""):
         self.addr, self.seq, self.clock = (host, port), 0, clock
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        if source:
+            self.sock.bind((source, 0))
 
     def send(self, m):
         self.seq += 1

@@ -10,7 +10,9 @@ home, table frame) and the racket target (position, velocity, face normal, table
          step grid along the racket velocity.
   step   advance: the hold counts down, then the clip advances one frame; at its end, back to WAIT.
   replan apply_replan (same swing and aim): moves the target, the strike time while still in the hold, and (runs trained with
-         re-steps) the station sideways while >= restep_min steps remain; ignored in the last freeze_steps steps.
+         re-steps) the station sideways while >= restep_min steps remain; ignored in the last freeze_steps steps. A re-plan at a
+         moved plane (station_dx, BallPipeline replane_max) also moves the station forward / back, only while >= restep_min
+         steps remain (else it is refused).
 """
 
 from __future__ import annotations
@@ -85,11 +87,16 @@ class SwingClock:
         self.tn = np.asarray(plan["normal"], float)
         return h
 
-    def apply_replan(self, rp, k_now):
-        """A re-plan for the swing in progress. Returns whether it was applied."""
+    def apply_replan(self, rp, k_now, station_dx=0.0):
+        """A re-plan for the swing in progress (station_dx: its plane, and so the station, moved forward by this much). Returns
+        whether it was applied."""
         frames = self.strike_step() - self.t
         if not rp["valid"] or self.hold + frames < self.freeze_steps:
             return False
+        if station_dx:
+            if not (self.restep_min > 0 and self.hold + frames >= self.restep_min):
+                return False
+            self.station = np.array([self.station[0] + float(station_dx), self.station[1]])
         tj = float(rp["t_strike"])
         Kj = int(np.round(tj / self.dt))
         if self.hold > 0:

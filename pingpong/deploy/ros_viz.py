@@ -26,9 +26,11 @@ from pingpong.deploy.perception import START
 from pingpong.deploy.table_frame import mat_to_quat_xyzw
 
 
-class RosPublisher:
-    def __init__(self, frame, hz=60.0, node_name="pingpong_perception", topic_ns="/pingpong", table_frame_id="pp_table",
-                 pelvis_frame_id="pp_pelvis", opti_frame_id="optitrack", raw_markers=False):
+class RosNode:
+    """A ROS 2 node that draws in the table frame: the message classes (self.m), helpers that fill them, the table's markers."""
+
+    def __init__(self, node_name, table_frame_id="pp_table", needs="--publish-data needs ROS 2",
+                 how="`source /opt/ros/foxy/setup.bash`, then run with the system python3 (Foxy: Python 3.8), which also needs numpy and PyYAML"):
         try:
             import rclpy
             from builtin_interfaces.msg import Duration
@@ -39,44 +41,28 @@ class RosPublisher:
             from tf2_ros.transform_broadcaster import TransformBroadcaster
             from visualization_msgs.msg import Marker, MarkerArray
         except ImportError as e:
-            raise RuntimeError(f"--publish-data needs ROS 2 ({e}): `source /opt/ros/foxy/setup.bash`, then run with the system python3 "
-                               "(Foxy: Python 3.8), which also needs numpy and PyYAML") from e
+            raise RuntimeError(f"{needs} ({e}): {how}") from e
         self.m = dict(Duration=Duration, Point=Point, Point32=Point32, PointStamped=PointStamped, Polygon=Polygon,
                       PolygonStamped=PolygonStamped, Pose=Pose, PoseStamped=PoseStamped, Quaternion=Quaternion, Transform=Transform,
                       TransformStamped=TransformStamped, Vector3=Vector3, ColorRGBA=ColorRGBA, Header=Header, Marker=Marker,
                       MarkerArray=MarkerArray)
-        from pingpong import config
-
         self.rclpy = rclpy
         if not rclpy.ok():
             rclpy.init()
-        self.node = rclpy.create_node(node_name)
-        self.frame, self.period = frame, 1.0 / max(hz, 1e-3)
-        self.fid, self.pid, self.oid = table_frame_id, pelvis_frame_id, opti_frame_id
-        ns = topic_ns.rstrip("/")
-        self.pub_pelvis = self.node.create_publisher(PoseStamped, ns + "/pelvis", 10)
-        self.pub_ball = self.node.create_publisher(PointStamped, ns + "/ball", 10)
-        self.pub_centre = self.node.create_publisher(PointStamped, ns + "/ball_centre", 10)
-        self.raw_markers = raw_markers
-        self.cands, self.cands_k, self.cands_fresh = np.zeros((0, 3)), np.zeros(0, int), False
-        self.pub_table = self.node.create_publisher(PolygonStamped, ns + "/table", 10)
-        self.pub_markers = self.node.create_publisher(MarkerArray, ns + "/markers", 10)
+        self.node, self.fid = rclpy.create_node(node_name), table_frame_id
         self.tf = TransformBroadcaster(self.node)
         self.tf_static = StaticTransformBroadcaster(self.node)
+
+    def set_table(self, frame):
+        """The table's size from a calibration (TableFrame), else table.yaml's."""
+        from pingpong import config
+
         T = config.table()["table"]
         self.n0 = float(T["near_edge_x"])
         self.L = float(frame.length or T["length"])
         self.W = float(frame.width or T["width"])
         self.h = float(frame.table_height or T["height"])
         self.net_h = float(config.table().get("net", {}).get("height", 0.1525))
-        self.pelvis = None  # (pos, R) latest
-        self.ball, self.ball_fresh = None, False
-        self.trail = []
-        self.table_pts = np.zeros((0, 3))
-        self.unlabeled = np.zeros((0, 3))
-        self.t_last = -np.inf
-        self.n_published = self.n_errors = 0
-        self.tf_static.sendTransform(self._transform(self.oid, self.fid, frame.origin, frame.R))
 
     # ---- message helpers ----------------------------------------------------------------------------------------------------
     def _header(self, frame_id):
@@ -112,6 +98,53 @@ class RosPublisher:
     def corners(self):
         n0, L, hw, h = self.n0, self.L, self.W / 2, self.h
         return [(n0, hw, h), (n0 + L, hw, h), (n0 + L, -hw, h), (n0, -hw, h)]  # near-left, far-left, far-right, near-right
+
+    def table_markers(self):
+        """The table top, its outline and centre line, and the net."""
+        M, c = self.m["Marker"], self.corners()
+        n0, L, W, h = self.n0, self.L, self.W, self.h
+        return [
+            self._marker("table", 0, M.CUBE, (0.05, 0.2, 0.45, 0.6), (L, W, 0.02), (n0 + L / 2, 0.0, h - 0.01)),
+            self._marker("table", 1, M.LINE_STRIP, (1.0, 1.0, 1.0, 1.0), (0.01, 0, 0), points=c + [c[0]]),
+            self._marker("table", 2, M.LINE_LIST, (1.0, 1.0, 1.0, 0.6), (0.004, 0, 0),
+                         points=[(n0, 0.0, h + 0.001), (n0 + L, 0.0, h + 0.001)]),  # the centre line
+            self._marker("net", 0, M.CUBE, (0.9, 0.9, 0.9, 0.5), (0.005, W + 2 * 0.1525, self.net_h),
+                         (n0 + L / 2, 0.0, h + self.net_h / 2)),
+        ]
+
+    def close(self):
+        try:
+            self.node.destroy_node()
+            if self.rclpy.ok():
+                self.rclpy.shutdown()
+        except Exception:
+            pass
+
+
+class RosPublisher(RosNode):
+    def __init__(self, frame, hz=60.0, node_name="pingpong_perception", topic_ns="/pingpong", table_frame_id="pp_table",
+                 pelvis_frame_id="pp_pelvis", opti_frame_id="optitrack", raw_markers=False):
+        super().__init__(node_name, table_frame_id)
+        PoseStamped, PointStamped, PolygonStamped, MarkerArray = (self.m[k] for k in ("PoseStamped", "PointStamped", "PolygonStamped", "MarkerArray"))
+        self.frame, self.period = frame, 1.0 / max(hz, 1e-3)
+        self.pid, self.oid = pelvis_frame_id, opti_frame_id
+        ns = topic_ns.rstrip("/")
+        self.pub_pelvis = self.node.create_publisher(PoseStamped, ns + "/pelvis", 10)
+        self.pub_ball = self.node.create_publisher(PointStamped, ns + "/ball", 10)
+        self.pub_centre = self.node.create_publisher(PointStamped, ns + "/ball_centre", 10)
+        self.raw_markers = raw_markers
+        self.cands, self.cands_k, self.cands_fresh = np.zeros((0, 3)), np.zeros(0, int), False
+        self.pub_table = self.node.create_publisher(PolygonStamped, ns + "/table", 10)
+        self.pub_markers = self.node.create_publisher(MarkerArray, ns + "/markers", 10)
+        self.set_table(frame)
+        self.pelvis = None  # (pos, R) latest
+        self.ball, self.ball_fresh = None, False
+        self.trail = []
+        self.table_pts = np.zeros((0, 3))
+        self.unlabeled = np.zeros((0, 3))
+        self.t_last = -np.inf
+        self.n_published = self.n_errors = 0
+        self.tf_static.sendTransform(self._transform(self.oid, self.fid, frame.origin, frame.R))
 
     # ---- input ---------------------------------------------------------------------------------------------------------------
     def update(self, f, msgs, candidates=None):
@@ -165,14 +198,7 @@ class RosPublisher:
         c = self.corners()
         self.pub_table.publish(m["PolygonStamped"](header=self._header(self.fid), polygon=m["Polygon"](
             points=[m["Point32"](x=float(q[0]), y=float(q[1]), z=float(q[2])) for q in c])))
-        n0, L, W, h = self.n0, self.L, self.W, self.h
-        mk = [
-            self._marker("table", 0, M.CUBE, (0.05, 0.2, 0.45, 0.6), (L, W, 0.02), (n0 + L / 2, 0.0, h - 0.01)),
-            self._marker("table", 1, M.LINE_STRIP, (1.0, 1.0, 1.0, 1.0), (0.01, 0, 0), points=c + [c[0]]),
-            self._marker("table", 2, M.LINE_LIST, (1.0, 1.0, 1.0, 0.6), (0.004, 0, 0),
-                         points=[(n0, 0.0, h + 0.001), (n0 + L, 0.0, h + 0.001)]),  # the centre line
-            self._marker("net", 0, M.CUBE, (0.9, 0.9, 0.9, 0.5), (0.005, W + 2 * 0.1525, self.net_h),
-                         (n0 + L / 2, 0.0, h + self.net_h / 2)),
+        mk = self.table_markers() + [
             self._marker("home", 0, M.CYLINDER, (0.6, 0.6, 0.6, 0.8), (0.2, 0.2, 0.005), (0.0, 0.0, 0.0025)),
         ]
         if fresh:  # the ball's centre: one dot per ball candidate
@@ -191,11 +217,3 @@ class RosPublisher:
             mk.append(self._marker(ns, 0, M.SPHERE_LIST, color, (d, d, d), points=list(pts)) if len(pts) else self._delete(ns, 0))
         self.pub_markers.publish(m["MarkerArray"](markers=mk))
         self.ball_fresh = self.cands_fresh = False
-
-    def close(self):
-        try:
-            self.node.destroy_node()
-            if self.rclpy.ok():
-                self.rclpy.shutdown()
-        except Exception:
-            pass

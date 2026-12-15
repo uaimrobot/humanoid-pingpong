@@ -14,11 +14,13 @@ Timestamps, two ways (no clock needs to be synchronized between computers):
                               the receiver keeps it as it is (the simulation may run slower or faster than real time).
 
 Wire format (little endian):
-    header   magic "PPMC" (4s) | seq (u32) | t_src s (f64) | age s (f32) | flags (u8: bit 0 pelvis valid, bit 1 world clock, bit 2 table)
-             | n (u16)
+    header   magic "PPMC" (4s) | seq (u32) | t_src s (f64) | age s (f32) | flags (u8: bit 0 pelvis valid, bit 1 world clock, bit 2 table,
+             bit 3 torso valid) | n (u16)
     pelvis   (if valid) position xyz (3 x f64), quaternion x y z w (4 x f64), OptiTrack coordinates, z up
     table    (if bit 2) k (u8), k x (x, y, z) f32: the table rigid body's markers (labeled by Motive: never taken for the ball)
     markers  n x (x, y, z) f32, OptiTrack coordinates (unlabeled markers: the ball and anything else the cameras see)
+    torso    (if bit 3; 2026-12-11) the torso rigid body as the pelvis's: position (3 x f64), quaternion x y z w (4 x f64). Last, so
+             that a receiver older than it reads the rest unchanged and sees no torso
 """
 
 from __future__ import annotations
@@ -37,6 +39,7 @@ HEADER = struct.Struct("<4sIdfBH")
 MAX_UDP = 1400  # one datagram; at most (1400 - header - pelvis) / 12 markers fit
 WORLD_CLOCK = 2  # flag: t_src is the simulated world's clock
 TABLE = 4  # flag: the table rigid body's markers follow the pelvis
+TORSO = 8  # flag: the torso rigid body's pose follows the markers
 
 
 @dataclass
@@ -50,6 +53,8 @@ class MocapFrame:
     world_clock: bool = False
     table_markers: np.ndarray | None = None  # (k, 3): the table rigid body's markers, OptiTrack coordinates (None: no table rigid body)
     t_src: float = 0.0  # the sender's own capture time (Motive's frame time; the simulated world's clock)
+    torso_pos: np.ndarray | None = None  # the torso rigid body (OptiTrack coordinates); None: not tracked / not streamed
+    torso_quat: np.ndarray | None = None  # x y z w
 
 
 class ClockMap:
@@ -74,7 +79,7 @@ class ClockMap:
         return t_src + self._med
 
 
-def encode(seq, t_src, age, pelvis_pos, pelvis_quat, markers, world_clock=False, table_markers=None):
+def encode(seq, t_src, age, pelvis_pos, pelvis_quat, markers, world_clock=False, table_markers=None, torso_pos=None, torso_quat=None):
     markers = np.asarray(markers, np.float32).reshape(-1, 3)
     has = pelvis_pos is not None
     body = b""
@@ -83,10 +88,12 @@ def encode(seq, t_src, age, pelvis_pos, pelvis_quat, markers, world_clock=False,
     if table_markers is not None:
         tm = np.asarray(table_markers, np.float32).reshape(-1, 3)[:16]
         body += struct.pack("<B", len(tm)) + tm.tobytes()
-    n_fit = (MAX_UDP - HEADER.size - len(body)) // 12
+    tail = b"" if torso_pos is None else struct.pack("<3d4d", *np.asarray(torso_pos, float), *np.asarray(torso_quat, float))
+    n_fit = (MAX_UDP - HEADER.size - len(body) - len(tail)) // 12
     markers = markers[:n_fit]
-    flags = (1 if has else 0) | (WORLD_CLOCK if world_clock else 0) | (TABLE if table_markers is not None else 0)
-    return HEADER.pack(MAGIC, seq & 0xFFFFFFFF, float(t_src), float(age), flags, len(markers)) + body + markers.tobytes()
+    flags = ((1 if has else 0) | (WORLD_CLOCK if world_clock else 0) | (TABLE if table_markers is not None else 0)
+             | (TORSO if torso_pos is not None else 0))
+    return HEADER.pack(MAGIC, seq & 0xFFFFFFFF, float(t_src), float(age), flags, len(markers)) + body + markers.tobytes() + tail
 
 
 def decode(data, t_arrival):
@@ -108,10 +115,17 @@ def decode(data, t_arrival):
     if len(data) < off + 12 * n:
         return None
     markers = np.frombuffer(data, np.float32, count=3 * n, offset=off).reshape(n, 3).astype(float)
+    tpos = tquat = None
+    if flags & TORSO:
+        try:
+            v = struct.unpack_from("<3d4d", data, off + 12 * n)
+        except struct.error:
+            return None
+        tpos, tquat = np.array(v[:3]), np.array(v[3:])
     wc = bool(flags & WORLD_CLOCK)
     t = t_src if wc else t_arrival - age
     return MocapFrame(t=t, pelvis_pos=pos, pelvis_quat=quat, markers=markers, seq=seq, t_arrival=t + age if wc else t_arrival,
-                      world_clock=wc, table_markers=table, t_src=t_src)
+                      world_clock=wc, table_markers=table, t_src=t_src, torso_pos=tpos, torso_quat=tquat)
 
 
 class MocapSender:
@@ -119,9 +133,10 @@ class MocapSender:
         self.addr, self.seq = (host, port), 0
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 
-    def send(self, t_src, age, pelvis_pos, pelvis_quat, markers, world_clock=False, table_markers=None):
+    def send(self, t_src, age, pelvis_pos, pelvis_quat, markers, world_clock=False, table_markers=None, torso_pos=None, torso_quat=None):
         self.seq += 1
-        self.sock.sendto(encode(self.seq, t_src, age, pelvis_pos, pelvis_quat, markers, world_clock, table_markers), self.addr)
+        self.sock.sendto(encode(self.seq, t_src, age, pelvis_pos, pelvis_quat, markers, world_clock, table_markers, torso_pos, torso_quat),
+                         self.addr)
         return self.seq
 
     def close(self):

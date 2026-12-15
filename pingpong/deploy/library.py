@@ -38,7 +38,12 @@ class SwingLibrary:
         self.strike_pos = lib["body_pos_w"][k, fi] - st  # relative to the swing's station (its pelvis xy at frame 0)
         self.strike_vel = lib["body_lin_vel_w"][k, fi]
         self.strike_normal = np.stack([sign[c] * quat_mat(lib["body_quat_w"][k[c], fi])[:, 1] for c in range(len(k))])
-        self.ready_q = lib["joint_pos"][self.seg_start]  # (swings, joints), policy order
+        self.joint_pos = lib["joint_pos"]  # (frames, joints), policy order: the reference look-ahead's source
+        self.ready_q = self.joint_pos[self.seg_start]  # (swings, joints)
+        self.joint_vel = lib["joint_vel"]  # the `joint_vel` look-ahead's source
+        self.pelvis_pos = lib["body_pos_w"][:, pi]  # (frames, 3): the `pelvis` look-ahead's source
+        pq = lib["body_quat_w"][:, pi]  # wxyz
+        self.pelvis_yaw = np.arctan2(2 * (pq[:, 0] * pq[:, 3] + pq[:, 1] * pq[:, 2]), 1 - 2 * (pq[:, 2] ** 2 + pq[:, 3] ** 2))
         self.ready_root_z = lib["body_pos_w"][self.seg_start, pi, 2]
         self.ready_root_quat = lib["body_quat_w"][self.seg_start, pi]
 

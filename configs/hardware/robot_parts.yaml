@@ -42,8 +42,8 @@ paddle:
   handle_mass: 0.030        # share of `mass` in the handle; status: estimate (wood ~0.5 g/cm3)
   handle_thickness_mm: 24.6 # status: measured (at the butt end)
   handle_width_mm: 33.8     # status: measured (at the butt end)
-  handle_length_mm: 103.0   # status: estimate. MEASURE IT (it sets where the blade centre is).
-  blade_length_mm: 159.0    # status: estimate (overall length 262 mm). MEASURE IT.
-  blade_width_mm: 150.0     # status: estimate. MEASURE IT.
-  blade_thickness_mm: 7.0   # blade + both rubbers
+  handle_length_mm: 100.0   # status: spec (the paddle's product listing, Butterfly, 2026-12-01; was an estimate, 103). Sets where the blade centre is.
+  blade_length_mm: 153.0    # status: spec (listing: blade 153 x 153 mm, overall 253 mm; was 159, an estimate)
+  blade_width_mm: 153.0     # status: spec (listing; was 150, an estimate)
+  blade_thickness_mm: 7.0   # blade + both rubbers; status: estimate (listing: rubber 1.7 mm, blade not given)
   face_frame_mass: 0.001    # the frame link at the blade centre carries 1 g, taken off the blade

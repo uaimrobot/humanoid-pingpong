@@ -4,6 +4,7 @@ would receive, in a made-up OptiTrack frame the robot does not know (it recovers
     em = MocapEmulator(origin, R, hz=240, noise=0.001, latency=0.010, pelvis_noise=0.0005, clutter=2, rng=...)
     em.table_markers()                      # the corner markers, OptiTrack coordinates, as recorded once per session
     em.add_ball(t, p_table); em.add_pelvis(t, p_table, R_table)       # truth, as the simulation steps (any rate)
+    em.add_torso(t, p_table, R_table)       # (2026-12-11) torso_link's truth: a torso rigid body (its rotation interpolated, not held)
     frames = em.poll(now)                   # MocapFrames whose arrival time (capture + latency) has come, capture time on the sim clock
 
 Frames are taken on a grid of period 1/hz (random phase); a ball marker is present only while `ball_visible`; stray markers
@@ -29,13 +30,18 @@ from pingpong.deploy.table_frame import mat_to_quat_xyzw, quat_xyzw_to_mat  # no
 class MocapEmulator:
     def __init__(self, origin, R, hz=240.0, noise=0.001, latency=0.010, pelvis_noise=0.0005, pelvis_rot_noise_deg=0.1, clutter=2,
                  rng=None, marker_height=0.0, ball_stickers=0, cameras=None, sticker_view_deg=65.0, min_cams=2, sticker_drop=0.1,
-                 pelvis_pivot=(0.0, 0.0, 0.0), ball_noise=None, far_drop=0.0, far_x=2.2):
+                 pelvis_pivot=(0.0, 0.0, 0.0), ball_noise=None, far_drop=0.0, far_x=2.2, torso_pivot=(0.0, 0.0, 0.0), torso_body=None):
         self.origin, self.R = np.asarray(origin, float), np.asarray(R, float)  # p_opti = origin + R @ p_table
         self.hz, self.noise, self.latency = hz, noise, latency
         self.pelvis_noise, self.pelvis_rot_noise = pelvis_noise, np.radians(pelvis_rot_noise_deg)
         # the pelvis origin as seen from the rigid body's pivot, in the rigid body's axes (add_pelvis's R; the pelvis's in RoboJuDo's
         # simulation): a Motive pivot that is not at the pelvis origin (run_perception.py --pelvis-pivot undoes it)
         self.pelvis_pivot = np.asarray(pelvis_pivot, float)
+        # the torso rigid body (2026-12-11): torso_link's origin seen from its pivot, in the rigid body's axes, and the rigid body's axes
+        # in torso_link's (rb = torso_link @ torso_body): what scripts/deploy/torso_calibration.py must find
+        self.torso_pivot = np.asarray(torso_pivot, float)
+        self.torso_body = np.eye(3) if torso_body is None else np.asarray(torso_body, float)
+        self.torso = []  # [(t, p_table, R_table)] torso_link's truth
         # m per axis on the BALL's markers only (None: `noise`): the lab's stickered ball scatters ~6 mm after the sphere fit (5.5 mm per
         # marker), its table markers do not
         self.ball_noise = noise if ball_noise is None else ball_noise
@@ -115,6 +121,29 @@ class MocapEmulator:
     def add_pelvis(self, t, p, R):
         self.pelvis.append((t, np.asarray(p, float), np.asarray(R, float)))
 
+    def add_torso(self, t, p, R):
+        self.torso.append((t, np.asarray(p, float), np.asarray(R, float)))
+
+    def _torso_at(self, tf):
+        """torso_link at tf: position and rotation interpolated (the waist turns fast: the pelvis's held rotation would be ms off)."""
+        tl = self.torso
+        if not tl:
+            return None
+        if tf <= tl[0][0]:
+            return tl[0][1], tl[0][2]
+        if tf >= tl[-1][0]:
+            return tl[-1][1], tl[-1][2]
+        k = next(i for i in range(len(tl) - 1, 0, -1) if tl[i - 1][0] <= tf)
+        (t0, p0, R0), (t1, p1, R1) = tl[k - 1], tl[k]
+        a = (tf - t0) / max(t1 - t0, 1e-9)
+        D = R0.T @ R1  # R0 -> R1, turned by a part a of its angle
+        ang = np.arccos(np.clip((np.trace(D) - 1.0) / 2.0, -1.0, 1.0))
+        if ang < 1e-9:
+            return p0 + a * (p1 - p0), R0
+        ax = np.array([D[2, 1] - D[1, 2], D[0, 2] - D[2, 0], D[1, 0] - D[0, 1]]) / (2.0 * np.sin(ang))
+        K = np.array([[0, -ax[2], ax[1]], [ax[2], 0, -ax[0]], [-ax[1], ax[0], 0]])
+        return p0 + a * (p1 - p0), R0 @ (np.eye(3) + np.sin(a * ang) * K + (1 - np.cos(a * ang)) * K @ K)
+
     def _ball_at(self, tf, max_gap=0.02):
         """The ball's truth position at tf, interpolated between the two samples around it; None when tf is outside the samples
         or between two shots (samples more than max_gap apart are not joined)."""
@@ -170,12 +199,23 @@ class MocapEmulator:
                 K = np.array([[0, -w[2], w[1]], [w[2], 0, -w[0]], [-w[1], w[0], 0]])
                 Rw = self.R @ (np.eye(3) + K) @ Rp
                 pos, quat = self.to_opti(p - Rp @ self.pelvis_pivot) + self.rng.normal(0, self.pelvis_noise, 3), mat_to_quat_xyzw(Rw)
+            tor = self._torso_at(tf)
+            tpos = tquat = None
+            if tor is not None:  # the rigid body: torso_link turned by torso_body, its pivot torso_pivot (rb axes) from torso_link's origin
+                p, Rt = tor
+                Rb = Rt @ self.torso_body
+                w = self.rng.normal(0, self.pelvis_rot_noise, 3)
+                K = np.array([[0, -w[2], w[1]], [w[2], 0, -w[0]], [-w[1], w[0], 0]])
+                tpos = self.to_opti(p - Rb @ self.torso_pivot) + self.rng.normal(0, self.pelvis_noise, 3)
+                tquat = mat_to_quat_xyzw(self.R @ (np.eye(3) + K) @ Rb)
             self.seq += 1
             out.append(MocapFrame(t=tf, pelvis_pos=pos, pelvis_quat=quat, markers=np.array(markers).reshape(-1, 3), seq=self.seq,
-                                  t_arrival=tf + self.latency, table_markers=table))
+                                  t_arrival=tf + self.latency, table_markers=table, torso_pos=tpos, torso_quat=tquat))
         # keep the histories short
         if len(self.pelvis) > 40:
             self.pelvis = self.pelvis[-20:]
+        if len(self.torso) > 200:
+            self.torso = self.torso[-100:]
         if len(self.ball) > 600:
             self.ball, self._bt = self.ball[-300:], self._bt[-300:]
         return out

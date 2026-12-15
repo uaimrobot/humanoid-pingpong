@@ -17,7 +17,10 @@ Rules (thresholds are the simulator's launch statistics: balls leave at x 3.35-3
     its first sample.
   * the tracked ball is the marker nearest the position extrapolated at the last velocity, within `gate` m + `gate_speed` x speed
     x dt; other markers (reflections, a hand, the table markers if left on) are ignored while a ball is tracked.
-  * after a shot ends no new one starts for `cooldown` s, and a ball leaving toward the opponent never starts one.
+  * after a shot ends no new one starts for `cooldown` s, and a ball leaving toward the opponent never starts one. 0.5 s since 2026-12-15
+    (0.8 before): in the MuJoCo self-rallies the opponent hits 0.58 (1st percentile) / 0.90 (median) s after our strike, so with 0.8 s 4 of
+    10 balls were told late (logs/two_robots/rally_intervals.py). Not shorter: the player drops a ball whose START comes while its own
+    swing still plays, up to 0.52 s after the strike (logs/two_robots/pause_length.py: with 0.5 s the earliest START comes 0.56 s after it).
   * weak candidates (`update(t, P, weak)`: a stickered ball seen with fewer stickers than a sample needs, its centre 1-2 cm off)
     may extend a path and the tracked ball - bridging the frames a thin camera coverage loses - but a path needs `min_strong`
     good samples to become a shot, its straight-line check allows them `weak_tol`, and "turned" looks at the good samples only;
@@ -33,7 +36,7 @@ import numpy as np
 
 
 class ShotDetector:
-    def __init__(self, start_x=2.0, min_speed=1.5, confirm=4, gate=0.06, gate_speed=1.5, max_gap=0.10, cooldown=0.8, timeout=2.5,
+    def __init__(self, start_x=2.0, min_speed=1.5, confirm=4, gate=0.06, gate_speed=1.5, max_gap=0.10, cooldown=0.5, timeout=2.5,
                  turn_speed=1.0, max_paths=8, line_tol=0.006, median_frac=0.5, stall_speed=0.3, stall_n=8, floor_z=0.05, behind_x=-0.6, volume=((-0.6, 4.5), (-1.6, 1.6), (0.0, 2.6)),
                  pending_miss=1, turn_window=0.05, turn_dist=0.03, stall_spread=0.02, weak_tol=0.03, min_strong=2):
         self.start_x, self.min_speed, self.confirm = start_x, min_speed, confirm

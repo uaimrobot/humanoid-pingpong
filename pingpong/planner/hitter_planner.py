@@ -73,6 +73,21 @@ class PlannerCfg:
     # aim. The mixed library's push as nearest type took fast normal balls; in the rally it is best kept for the balls nothing
     # else can play (2026-10-21: +4.9 points on short balls), so its training targets should be those balls too
     fallback_types: tuple = ()
+    # stroke-type choice. "nearest": the type whose strike point is nearest the ball, whatever the time (HITTER, every run up to fix8).
+    # "on_time" (version-1, 2026-11-30): the nearest type that has a swing ON TIME, if its strike point is at most on_time_slack m
+    # farther than the nearest type's; else the nearest (late). With "nearest", a far-reaching push (lead 0.54 s) took 2,015 ordinary
+    # backhand balls, 22 % of them late, while the backhand blocks and t150 got no balls at all.
+    # "least_turn" (stroke library v2, 2026-12-14; docs/stroke_library_retrain_design.md 3.1): of the types "on_time" accepts (a swing
+    # on time, strike point within on_time_slack of the nearest type's), the one whose own racket velocity at the strike (its slowest
+    # on-time swing's) points nearest the racket velocity "on_time"'s plan asks for; a type whose speed cap (speed_cap x its clip
+    # speed) is below that racket's speed comes after every other. Its plan is then made for that swing (same aim); if it is not
+    # valid, "on_time"'s plan stays. The policy bends a clip less, the less its racket is turned (logs/c3_precision/strokes/).
+    # A type other than "on_time"'s own pick must also meet the ball inside least_turn_reach (lateral half width, height range of the
+    # crossing relative to its swing's reference strike: training's command.planner_reach, whose filter drops the rows outside it;
+    # without it 62 % of a v2 table's rows fell outside, vs 43 % with "on_time", 2026-12-14).
+    type_choice: str = "nearest"
+    on_time_slack: float = 0.2  # m
+    least_turn_reach: tuple = (0.25, -0.30, 0.10)  # m
     net_margin: float = 0.03  # m above the net top for the ball centre
     velocity_mode: str = "match_tangential"  # or "hitter"
     contact_offset: bool = True
@@ -425,10 +440,23 @@ class HitterPlanner:
         n_types = int(sw.seg_type.max()) + 1
         types = [k for k in range(n_types) if any(int(sw.seg_type[s]) == k and bool(allowed[s]) for s in range(S))]
         rep = [min((s for s in range(S) if int(sw.seg_type[s]) == k and bool(allowed[s])), key=lambda s: float(sw.tempo[s])) for k in types]
-        dist, ti = torch.stack([d_seg[r] for r in rep], 0).min(0)
+        D = torch.stack([d_seg[r] for r in rep], 0)  # (types, N)
+        dist, ti = D.min(0)
+        fits = torch.stack([(pred["t"][s] - wait >= sw.lead[s] + self.cfg.policy_dt - 1e-6) & pred["valid"][s] for s in range(S)], 0)
+        least_turn = self.cfg.type_choice == "least_turn"
+        if self.cfg.type_choice in ("on_time", "least_turn"):  # the nearest type with a swing on time, within on_time_slack of the nearest
+            on = torch.stack([torch.stack([fits[s] & allowed[s] for s in range(S) if int(sw.seg_type[s]) == k], 0).any(0) for k in types], 0)
+            D2 = torch.where(on & (D <= dist[None] + self.cfg.on_time_slack + 1e-9), D, torch.full_like(D, math.inf))
+            d2, ti2 = D2.min(0)
+            use = torch.isfinite(d2)
+            ti = torch.where(use, ti2, ti)
+            dist = torch.where(use, d2, dist)
+        elif self.cfg.type_choice != "nearest":
+            raise ValueError(f"PlannerCfg.type_choice {self.cfg.type_choice!r}: nearest, on_time or least_turn")
+        if least_turn and aim_u is None and self.cfg.random_aim:  # one aim draw for both plans of a ball (racket_target draws per call)
+            aim_u = torch.rand(N, 4, device=self.device)
         typ = torch.tensor(types, device=self.device)[ti]
         # tempo: the slowest swing of that type whose lead fits the time left; else the fastest (then it is late)
-        fits = torch.stack([(pred["t"][s] - wait >= sw.lead[s] + self.cfg.policy_dt - 1e-6) & pred["valid"][s] for s in range(S)], 0)
         swing = torch.zeros(N, dtype=torch.long, device=self.device)
         best_tempo = torch.full((N,), math.inf, device=self.device)
         fastest = torch.zeros(N, dtype=torch.long, device=self.device)
@@ -449,6 +477,55 @@ class HitterPlanner:
         p_hit, v_in, w_in, t_hit = sel("pos"), sel("vel"), sel("spin"), sel("t")
         tgt = self.racket_target(p_hit, v_in, w_in, swing, aim_u=aim_u)
         tgt["valid"] = torch.isfinite(dist) & tgt["valid"]  # a predicted crossing AND a net-clearing return
+        if least_turn:
+            swing, typ, dist, p_hit, v_in, w_in, t_hit, tgt = self._least_turn(
+                pred, allowed, fits, types, D2, use & ~late, swing, typ, dist, p_hit, v_in, w_in, t_hit, tgt, aim_u)
         t_hit = t_hit + (0.0 if t0 is None else t0)
         return dict(swing=swing, type=typ, late=late, t_strike=t_hit, p_ball=p_hit, v_ball=v_in, w_ball=w_in,
                     offset_yz=dist, **tgt)
+
+    def _least_turn(self, pred, allowed, fits, types, D2, ok, swing, typ, dist, p_hit, v_in, w_in, t_hit, tgt, aim_u):
+        """type_choice "least_turn" (PlannerCfg): among the types "on_time" accepted (D2 finite), per ball the type whose slowest
+        on-time swing's clip velocity is turned least from the racket velocity of the plan made (tgt); capped types last; a type
+        other than the plan's own only if its crossing is inside least_turn_reach. Balls where `ok` (an on-time plan) and that plan
+        is valid move to that swing when its own plan is valid."""
+        sw = self.swings
+        N, S = swing.shape[0], sw.pos.shape[0]
+        ar = torch.arange(N, device=self.device)
+        cand = torch.full((len(types), N), -1, dtype=torch.long, device=self.device)  # each type's slowest on-time swing
+        best_tempo = torch.full((len(types), N), math.inf, device=self.device)
+        for j, k in enumerate(types):
+            for s in range(S):
+                if not bool(allowed[s]) or int(sw.seg_type[s]) != k:
+                    continue
+                better = fits[s] & (sw.tempo[s] < best_tempo[j])
+                cand[j] = torch.where(better, s, cand[j])
+                best_tempo[j] = torch.where(better, sw.tempo[s], best_tempo[j])
+        vr = tgt["v_racket"]
+        sp = vr.norm(dim=-1)
+        u = vr / sp[:, None].clamp_min(1e-9)
+        cs = cand.clamp_min(0)
+        vc = sw.vel[cs]  # (types, N, 3)
+        cos = ((vc * u[None]).sum(-1) / vc.norm(dim=-1).clamp_min(1e-9)).clamp(-1.0, 1.0)
+        score = torch.rad2deg(torch.acos(cos))
+        if self.cfg.speed_cap > 0:
+            score = score + 180.0 * (sp[None] > self.cfg.speed_cap * vc.norm(dim=-1)).float()
+        lat, lo, hi = self.cfg.least_turn_reach  # a type other than on_time's pick: the crossing inside the reach box
+        d = pred["pos"][cs, ar[None]] - sw.pos[cs]  # (types, N, 3)
+        reach = (d[..., 1].abs() <= lat) & (d[..., 2] >= lo) & (d[..., 2] <= hi)
+        score = torch.where(torch.isfinite(D2) & (cand >= 0) & (reach | (cand == swing[None])), score, torch.full_like(score, math.inf))
+        best, j = score.min(0)
+        s1 = cand[j, ar]
+        move = ok & tgt["valid"] & torch.isfinite(best) & (s1 != swing)
+        if not bool(move.any()):
+            return swing, typ, dist, p_hit, v_in, w_in, t_hit, tgt
+        s1 = torch.where(move, s1, swing)
+        sel = lambda k: pred[k][s1, ar]  # noqa: E731
+        p1, v1, w1, t1 = sel("pos"), sel("vel"), sel("spin"), sel("t")
+        tg1 = self.racket_target(p1, v1, w1, s1, aim_u=aim_u)
+        move &= tg1["valid"]
+        m1 = lambda a, b: torch.where(move.view(-1, *([1] * (a.dim() - 1))), a, b)  # noqa: E731
+        typ1 = torch.tensor(types, device=self.device)[j]
+        d1 = D2[j, ar]
+        tgt = {k: m1(tg1[k], v_) for k, v_ in tgt.items()}
+        return m1(s1, swing), m1(typ1, typ), m1(d1, dist), m1(p1, p_hit), m1(v1, v_in), m1(w1, w_in), m1(t1, t_hit), tgt

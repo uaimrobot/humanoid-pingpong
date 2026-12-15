@@ -44,19 +44,24 @@ def mat_to_quat_xyzw(R):
 
 
 class TableFrame:
-    def __init__(self, origin, R, table_height=None, width=None, length=None, ref_markers=None, pelvis_rotation=None, pelvis_pivot=None):
+    def __init__(self, origin, R, table_height=None, width=None, length=None, ref_markers=None, pelvis_rotation=None, pelvis_pivot=None,
+                 torso_rotation=None, torso_pivot=None):
         """origin: HOME in OptiTrack coordinates (on the floor). R: columns are the table axes (x, y, z) in OptiTrack coordinates.
         ref_markers: where the table's markers were at calibration, in the table frame (a table rigid body: perception watches them).
         pelvis_rotation: the pelvis rigid body's frame -> the pelvis frame (pose()'s body_rotation), measured by calibration with the
         robot facing the table (calibration.pelvis_heading); None: the rigid body's axes are the pelvis's.
         pelvis_pivot: the pelvis origin as seen from the rigid body's pivot, in the PELVIS axes (x forward, y left, z up), m - from the
-        legs' forward kinematics (run_pingpong.py logs it; run_perception.py --pelvis-pivot); None: Motive's pivot is at the pelvis origin."""
+        legs' forward kinematics (run_pingpong.py logs it; run_perception.py --pelvis-pivot); None: Motive's pivot is at the pelvis origin.
+        torso_rotation, torso_pivot: the same for a TORSO rigid body (2026-12-11; its frame -> torso_link's, and torso_link's origin
+        from the rigid body's pivot in torso_link's axes), from scripts/deploy/torso_calibration.py; None: identity / no offset."""
         self.origin = np.asarray(origin, float)
         self.R = np.asarray(R, float)  # table <- columns: p_opti = origin + R @ p_table
         self.table_height, self.width, self.length = table_height, width, length
         self.ref_markers = None if ref_markers is None else np.asarray(ref_markers, float).reshape(-1, 3)
         self.pelvis_rotation = None if pelvis_rotation is None else np.asarray(pelvis_rotation, float).reshape(3, 3)
         self.pelvis_pivot = None if pelvis_pivot is None else np.asarray(pelvis_pivot, float).reshape(3)
+        self.torso_rotation = None if torso_rotation is None else np.asarray(torso_rotation, float).reshape(3, 3)
+        self.torso_pivot = None if torso_pivot is None else np.asarray(torso_pivot, float).reshape(3)
 
     # ---- building it ------------------------------------------------------------------------------------------------------
     @classmethod
@@ -107,6 +112,15 @@ class TableFrame:
             m["pivot_offset"] = (np.eye(3) if self.pelvis_rotation is None else self.pelvis_rotation) @ self.pelvis_pivot
         return m
 
+    def torso_mount(self):
+        """pose()'s pivot_offset and body_rotation for the torso rigid body (-> torso_link), from the calibration ({} when none)."""
+        m = {}
+        if self.torso_rotation is not None:
+            m["body_rotation"] = self.torso_rotation
+        if self.torso_pivot is not None:
+            m["pivot_offset"] = (np.eye(3) if self.torso_rotation is None else self.torso_rotation) @ self.torso_pivot
+        return m
+
     # ---- checking it ------------------------------------------------------------------------------------------------------
     def report(self, table_cfg):
         """The measured table against configs/hardware/table.yaml (config.table()["table"]): {name: (measured, configured)} and the
@@ -134,12 +148,16 @@ class TableFrame:
             d["pelvis_rotation"] = self.pelvis_rotation.tolist()
         if self.pelvis_pivot is not None:
             d["pelvis_pivot"] = self.pelvis_pivot.tolist()
+        if self.torso_rotation is not None:
+            d["torso_rotation"] = self.torso_rotation.tolist()
+        if self.torso_pivot is not None:
+            d["torso_pivot"] = self.torso_pivot.tolist()
         return d
 
     @classmethod
     def from_dict(cls, d):
         return cls(d["origin"], d["R"], d.get("table_height"), d.get("width"), d.get("length"), d.get("ref_markers"),
-                   d.get("pelvis_rotation"), d.get("pelvis_pivot"))
+                   d.get("pelvis_rotation"), d.get("pelvis_pivot"), d.get("torso_rotation"), d.get("torso_pivot"))
 
     def match_ref_markers(self, markers_opti, max_match=0.05):
         """The table's markers seen now, matched to their calibrated places: {reference index: position in the table frame} (each

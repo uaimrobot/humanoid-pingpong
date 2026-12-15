@@ -97,7 +97,12 @@ class OnlineEstimator:
 
     def __init__(self, C, cam_hz, noise, fit_max=0.2, min_post=4, spin_sigma=40.0, spin_sigma_par=15.0, spin_deadband=15.0,
                  spin_significance=2.5, bounce_backoff=0.03, sim_dt=0.002, known_bounce=None, gate_sigma=8.0, gate_min=0.03,
-                 gate_min_obs=6, gate_max_drop=5):
+                 gate_min_obs=6, gate_max_drop=5, spin_prior=0.0):
+        """spin_prior [rad/s] (2026-12-06, 0 = off = the zero-mean prior): the pre-bounce spin prior's mean is this much TOPSPIN
+        (axis z x the horizontal flight direction) instead of none; the deadband / significance tests then measure the spin's
+        departure from it and fall back to it, not to 0. Robot returns carry ~ +45 rad/s of topspin; with the zero-mean prior an
+        early fit (0.1 s of flight) drops it and plans a short ball too deep."""
+        self.spin_prior = float(spin_prior)
         self.C, self.cam_hz, self.dt, self.noise = np.asarray(C, float), cam_hz, 1.0 / cam_hz, noise
         self.kd, self.km, self.g = self.C[0], self.C[1], self.C[2]
         self.fit_max, self.min_post = fit_max, min_post
@@ -165,7 +170,10 @@ class OnlineEstimator:
         jj = min(int(np.searchsorted(ks, k0 + min(K - k0, 5))), len(ks) - 1)  # the observation ~5 steps after the first one
         kk = int(ks[jj]) - k0
         v_guess = (obs[jj] - obs[0]) * self.cam_hz / kk
-        th = np.concatenate([obs[0] - v_guess * k0 / self.cam_hz, v_guess, np.zeros(3)])
+        # the prior's spin (scaled by 1/100 as the state): 0, or spin_prior of topspin about z x the horizontal flight direction
+        hz = np.array([-v_guess[1], v_guess[0], 0.0])
+        wp = hz / max(np.linalg.norm(hz), 1e-9) * (self.spin_prior / 100.0) if self.spin_prior else np.zeros(3)
+        th = np.concatenate([obs[0] - v_guess * k0 / self.cam_hz, v_guess, wp])
         scale = np.array([1.0] * 6 + [100.0] * 3)
         eps = np.array([1e-3] * 3 + [1e-2] * 3 + [5e-2] * 3)
         l_perp, l_par = (self.noise / (self.spin_sigma / 100.0)) ** 2, (self.noise / (self.spin_sigma_par / 100.0)) ** 2
@@ -186,18 +194,20 @@ class OnlineEstimator:
             L = np.zeros((9, 9))
             L[6:, 6:] = l_perp * np.eye(3) + (l_par - l_perp) * np.outer(vh, vh)
             H = J.T @ J + L
-            th = th + np.linalg.solve(H, J.T @ r - L @ th)
-            wn = max(np.linalg.norm(th[6:]), 1e-9)
-            th = np.concatenate([th[:6], th[6:] * min(3.0 * self.spin_sigma / 100.0 / wn, 1.0)])
+            th = th + np.linalg.solve(H, J.T @ r - L @ (th - np.concatenate([np.zeros(6), wp])))
+            dw = th[6:] - wp
+            wn = max(np.linalg.norm(dw), 1e-9)
+            th = np.concatenate([th[:6], wp + dw * min(3.0 * self.spin_sigma / 100.0 / wn, 1.0)])
         x = th * scale
         if self.deadband > 0 or self.significance > 0:  # small = noise: refit position, velocity with the spin at 0
             Cw = np.linalg.inv(H)[6:, 6:]
             var_perp = np.trace(Cw) - vh @ Cw @ vh
             sd_w = 100.0 * self.noise * math.sqrt(max(var_perp, 0.0))
-            w_perp = x[6:] - (x[6:] @ vh) * vh
-            if np.linalg.norm(x[6:]) < self.deadband or np.linalg.norm(w_perp) < self.significance * sd_w:
+            dwx = x[6:] - 100.0 * wp  # the spin's departure from the prior's (= the spin itself with the zero-mean prior)
+            w_perp = dwx - (dwx @ vh) * vh
+            if np.linalg.norm(dwx) < self.deadband or np.linalg.norm(w_perp) < self.significance * sd_w:
                 th0 = th.copy()
-                th0[6:] = 0.0
+                th0[6:] = wp
                 for _ in range(2):
                     f0, J = jac(th0, 6)
                     r = (obs - f0).reshape(-1)
