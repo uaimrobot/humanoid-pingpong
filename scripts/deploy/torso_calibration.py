@@ -20,10 +20,11 @@ seconds still in the ready pose, then shadow swings (script_plans) - the waist m
     $PY scripts/deploy/torso_calibration.py <record>.json --frame calibration/table_frame.json --write          # + save the mount
 
 WITHOUT a pelvis rigid body (2026-12-15): the robot is its own reference, standing with its TOES ON A LINE (pingpong/deploy/toe_line.py).
-Tape a line on the floor, parallel to the table's near edge and --toes metres from it (measured on the floor, from straight below the
-edge), and mark where the table's centre line crosses it. The robot stands before the table with both feet flat, the toe tips on the
-line, the mark in the middle between the feet. It may hang in the gantry with limp legs as long as both soles lie flat. Record ~20 s with
-perception streaming (the mount in --frame may be the rough one `calibrate` makes):
+Tape a straight line on the floor, PARALLEL to the table's near edge, about --toes metres from it. The robot stands anywhere along it,
+facing the table, both feet flat, the toe tips on the line. It may hang in the gantry with limp legs as long as both soles lie flat. How far
+it is from the table, and how far left or right, is found by itself (find_stands): during the record the torso is turned by hand about 30
+deg to each side, the stickers go round the waist, and the middle of that arc is the robot. Record ~20 s with perception streaming (the
+mount in --frame may be the rough one `calibrate` makes):
 
     python scripts/run_pingpong.py -c g1_pingpong_real --dry-run --pose-body torso --pose-record toes_1.json --max-seconds 20   # robot
     $PY scripts/deploy/torso_calibration.py toes_1.json [toes_2.json ...] --toes 0.40 --frame calibration/table_frame.json --write
@@ -36,6 +37,7 @@ is exactly as good as the pelvis it was calibrated against. Simulation check: sc
 """
 
 import argparse
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -52,6 +54,8 @@ from pingpong.deploy.toe_line import ToeStand  # noqa: E402
 SPEED_BINS = (0.0, 0.3, 1.0, 3.0, np.inf)  # rad/s of the waist (its fastest joint)
 FEET_STILL = 0.004  # m: --toes: a frame whose feet are this far from where they stood relative to each other is left out (a foot moved)
 MAX_SIDE = 0.15  # m: --toes: torso_link's origin is at most this far sideways from the middle of stickers on the torso
+MIN_TURN = 8.0  # deg (rms): --toes: the torso turned by less than this during the records: too little to see where the waist's axis is
+MAX_DISTANCE = 0.025, 0.15  # m: --toes: the distance to the table found and --toes differ by more than this: said, not written
 MAX_STANDS = (3.0, 0.02)  # deg, m: --toes: two records whose mounts differ by more than this: one was not placed well
 
 
@@ -134,6 +138,65 @@ def load(paths_, toes=None, centre=0.0):
     return rows, waist, q_age.pop()
 
 
+def mount_before(fr, ids, names):
+    """The calibration file `fr` as it was when these records were made. The same records once more, after a --write: the mount from before
+    that write, or the correction would be added twice. Some of them used and some new: refused, they were not made with the same mount."""
+    last = fr.get("torso_calibration") or {}
+    used = [i in (last.get("record_ids") or []) for i in ids]
+    if not any(used) or "before" not in last:
+        return fr
+    if not all(used):
+        new = ", ".join(Path(n).name for n, u in zip(names, used) if not u)
+        raise ValueError(f"{', '.join(Path(n).name for n, u in zip(names, used) if u)}: already used for the saved mount, {new} not. If {new} was "
+                         "recorded after that, calibrate with the new recordings only; if before, `calibrate --recalibrate-torso` and record all again")
+    print("these recordings are the ones the saved mount was made from: calibrated again from the mount before it")
+    return {**fr, **last["before"]}
+
+
+def stand_offsets(ps, Rs, ptl, rec):
+    """How far (x, y) each record's stand is off where it was assumed, from the turning of the torso: the rigid body goes round the waist
+    while the feet stay, and the centre of that arc is where the robot is. Least squares over all frames: ptl + offset[record] = ps +
+    Rs @ pX, pX (the mount's offset) the same in every record. -> {record: offset [m]}, rms [m]."""
+    ks = list(np.unique(rec))
+    A = np.zeros((len(rec), 3, 3 + 2 * len(ks)))
+    A[:, :, :3] = Rs
+    for j, k in enumerate(ks):
+        for ax in (0, 1):
+            A[rec == k, ax, 3 + 2 * j + ax] = -1.0
+    y = ptl - ps
+    keep = np.ones(len(rec), bool)
+    for _ in range(3):  # (frames far off the arc, a wrong solve of Motive's, are left out)
+        x = np.linalg.lstsq(A[keep].reshape(-1, A.shape[2]), y[keep].reshape(-1), rcond=None)[0]
+        e = np.linalg.norm(A @ x - y, axis=1)
+        keep = e < max(4.0 * float(np.median(e)), 0.004)
+    return {k: x[3 + 2 * j:5 + 2 * j] for j, k in enumerate(ks)}, float(np.sqrt(np.mean(e[keep] ** 2)))
+
+
+def find_stands(ps, Rs, Rtl, ptl, rec, names, toes):
+    """--toes without --centre: where the robot stood in each record, ptl being made with the feet's middle on the table's centre line and
+    the line at `toes`. -> {record: (x, y) to add [m]}, found (bool). Found from the turned torso (stand_offsets): neither the distance nor
+    the middle has to be measured, only the line has to be parallel to the table's edge. When the torso was hardly turned: the distance is
+    --toes, and left / right comes from the calibration in use: torso_link sideways where it says, which for the rough one `calibrate`
+    makes is Motive's own centre point."""
+    yaw = yaw_of(Rs @ mean_rotation(Rs).T)
+    turn = np.degrees(np.sqrt(np.mean(np.concatenate([wrap(yaw[rec == k] - yaw[rec == k].mean()) for k in np.unique(rec)]) ** 2)))
+    found = bool(turn >= MIN_TURN)
+    if found:
+        off, rms = stand_offsets(ps, Rs, ptl, rec)
+        print(f"\nwhere the robot stood, found from its torso turning about the waist (the stickers within {1000 * rms:.1f} mm of the arc):")
+    else:
+        lat = Rtl[:, :, 1]
+        side = np.einsum("ni,ni->n", ps - ptl, lat) / lat[:, 1]
+        off = {k: np.array([0.0, np.median(side[rec == k])]) for k in np.unique(rec)}
+        print(f"\nwhere the robot stood: the torso was turned too little to find it ({turn:.0f} deg rms, {MIN_TURN:g} needed). The distance is taken from "
+              f"--toes,\n  left / right from the centre point the rigid body has in Motive: as good as that point is in the middle of the robot.\n"
+              "  <-- better: record again and turn the torso about 30 deg to each side")
+    for k, (x, y) in off.items():
+        print(f"  {Path(names[k]).name}: toes {toes - x:.3f} m from the table's edge, the middle between the feet {abs(y) * 100:.1f} cm "
+              f"{'left' if y >= 0 else 'right'} of the table's centre line")
+    return off, found
+
+
 def fit_mount(RX, pX, slow):
     """Robust mean of the frames' own mounts over the slow frames: a first mean, then the frames within 3 robust sd (and 1 deg / 5 mm at
     least) of it. -> rotation, offset, the frames kept, every frame's distance from the mean (deg, m)."""
@@ -159,8 +222,9 @@ def main():
     ap.add_argument("--min_frames", type=int, default=50)
     ap.add_argument("--toes", type=float, default=None, metavar="M", help="no pelvis rigid body: the robot stood with its toe tips on a line "
                     "this far (m) from the table's near edge, measured on the floor (see above)")
-    ap.add_argument("--centre", type=float, default=0.0, metavar="M", help="with --toes: the middle between the feet was this far left of the "
-                    "table's centre line (right: negative)")
+    ap.add_argument("--centre", type=float, default=None, metavar="M", help="with --toes: where the robot stood, measured by hand: the middle "
+                    "between the feet this far left of the table's centre line (right: negative) and the toes exactly --toes from its edge, in "
+                    "every record. Default: both found from the torso turning, for each record")
     a = ap.parse_args()
     if a.write and not a.frame:
         ap.error("--write needs --frame")
@@ -168,7 +232,10 @@ def main():
         ap.error(f"--toes {a.toes:g}: metres from the table's edge to the line (0.40 = 40 cm)")
 
     try:
-        rows, waist, q_age = load(a.records, a.toes, a.centre)
+        now = json.load(open(a.frame)) if a.frame else {}
+        ids = [hashlib.sha1(Path(p).read_bytes()).hexdigest()[:16] for p in a.records]
+        fr = mount_before(now, ids, a.records)
+        rows, waist, q_age = load(a.records, a.toes, a.centre or 0.0)
     except (ValueError, OSError) as e:
         sys.exit(f"torso_calibration: {e}")
     ref = "measured pelvis" if a.toes is None else "pelvis from the feet"
@@ -203,6 +270,19 @@ def main():
     # torso_link from the pelvis, and X = sent^-1 @ torso_link per frame
     Rtl = Rp_ @ Rf
     ptl = pp + np.einsum("nij,nj->ni", Rp_, pf)
+    stands, far = None, 0.0
+    if a.toes is not None and a.centre is None:
+        stands, _ = find_stands(ps, Rs_, Rtl, ptl, rec, a.records, a.toes)
+        shift = np.array([[*stands[k], 0.0] for k in rec])
+        pp, ptl = pp + shift, ptl + shift
+        far = max(abs(float(v[0])) for v in stands.values())
+        if far > MAX_DISTANCE[0]:
+            print(f"  <-- {far * 100:.0f} cm from the {a.toes:g} m of --toes (the distance found is used): "
+                  + ("measure it again if it was meant to be exact" if far <= MAX_DISTANCE[1] else
+                     "one of the two is wrong. Is --toes in METRES from the table's edge to the line, and was the robot at this calibration's end of "
+                     "the table, the table where it was calibrated?"))
+            if far > MAX_DISTANCE[1] and a.write:
+                sys.exit("nothing written")
     RX = np.einsum("nji,njk->nik", Rs_, Rtl)
     pX = np.einsum("nji,nj->ni", Rs_, ptl - ps)
     # the rate at which the angles' timing turns the pelvis made from them: the waist's yaw; from the feet also the legs', which turn the
@@ -243,13 +323,12 @@ def main():
         worst = max(p[0] for p in pairs), max(p[1] for p in pairs)
         print(f"    two stands differ by at most {worst[0]:.1f} deg, {1000 * worst[1]:.0f} mm")
         if worst[0] > MAX_STANDS[0] or worst[1] > MAX_STANDS[1]:
-            print("    <-- the stands do not agree: were the toes on the line and the mark in the middle every time? Record the odd one again")
+            print("    <-- the stands do not agree: were both toes on the line every time, and the feet still? Record the odd one again")
     print(f"  the frames' own mounts around their mean: rotation p50 / p95 {np.percentile(ang[sel], 50):.2f} / "
           f"{np.percentile(ang[sel], 95):.2f} deg, offset p50 / p95 {1000 * np.percentile(dist[sel], 50):.1f} / "
           f"{1000 * np.percentile(dist[sel], 95):.1f} mm ({sel.sum()} kept of {slow.sum()} slow)")
 
     # the old mount (what perception applied: rotation B, pivot offset o in the rigid body's axes) and the new one
-    fr = json.load(open(a.frame)) if a.frame else {}
     B = np.eye(3) if fr.get("torso_rotation") is None else np.asarray(fr["torso_rotation"], float)
     o = np.zeros(3) if fr.get("torso_pivot") is None else B @ np.asarray(fr["torso_pivot"], float)
     B_new = B @ RX0
@@ -305,9 +384,12 @@ def main():
         json.dump(out, open(a.mount_out, "w"), indent=1)
         print(f"-> {a.mount_out}")
     if a.write:
+        before = {k: fr.get(k) for k in ("torso_rotation", "torso_pivot")}
         fr["torso_rotation"], fr["torso_pivot"] = B_new.tolist(), pivot_new.tolist()
         fr["torso_calibration"] = dict(records=[str(p) for p in a.records], frames=int(n), fit_frames=int(sel.sum()), timing=timing,
-                                       reference="pelvis rigid body" if a.toes is None else "toes on a line", toes=a.toes, centre=a.centre)
+                                       reference="pelvis rigid body" if a.toes is None else "toes on a line", toes=a.toes, centre=a.centre,
+                                       stands=None if stands is None else [[round(a.toes - float(x), 4), round(float(y), 4)] for x, y in stands.values()],
+                                       record_ids=ids, before=before)
         fr.pop("torso_rough", None)  # (the rough mount `calibrate` starts with is replaced)
         json.dump(fr, open(a.frame, "w"), indent=1)
         print(f"-> {a.frame}: torso_rotation, torso_pivot saved (perception uses them at its next start)")

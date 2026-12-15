@@ -138,12 +138,14 @@ another distance than the one calibrated with.
 the robot's skeleton, so after step 2 the program only knows roughly how the torso sits behind them and says `ROUGH ... do NOT play with it`.
 The robot's own joint angles give the rest while its feet are in a known place:
 
-- Put a straight tape line on the floor, parallel to the table's near edge and **0.40 m** from it. Measure on the floor, from straight below the
-  edge, at both ends of the line. Mark the point where the table's centre line crosses the tape.
-- Place the robot facing the table: **both toe tips touching the line**, both soles flat, feet about straight and 25-30 cm apart, the mark
-  in the middle between them. It can hang in the gantry with limp legs as long as both soles lie flat.
-- With `run` (or `run --view`) going on the Motive PC, record 20 s **on the robot** (no torque). Stand clear for the first 10 s, then turn its torso slowly
-  left and right by hand without moving the feet (this measures the timing):
+- Put a straight tape line on the floor, **parallel to the table's near edge**, about 0.40 m from it: measure from straight below the edge at
+  both ends of the line, the two must be equal. The distance itself need not be exact.
+- **The rope must carry the robot before the player starts: it goes limp, also with `--dry-run`** (the start switches Unitree's own standing off).
+- Place the robot anywhere along the line, facing the table: **both toe tips touching the line**, both soles flat, feet about straight and
+  25-30 cm apart. It can hang in the gantry with limp legs as long as both soles lie flat.
+- With `run` (or `run --view`) going on the Motive PC, record 20 s **on the robot** (no torque). Stand clear for the first 10 s, then turn its torso
+  slowly by hand, about 30 degrees to the left and to the right, without moving the feet. From this the program finds where the robot
+  stands (its distance from the table, and how far left or right: the stickers go round the waist) and the timing:
   ```bash
   python scripts/run_pingpong.py -c g1_pingpong_real --checkpoint $CK --dry-run --pose-body torso --pose-record toes_1.json --max-seconds 20
   ```
@@ -152,9 +154,11 @@ The robot's own joint angles give the rest while its feet are in a known place:
   ```bash
   python scripts/deploy/torso_calibration.py toes_1.json toes_2.json toes_3.json --toes 0.40 --frame calibration/robot_1.json --write
   ```
-  It refuses a lifted foot or an impossible distance, says when the recordings do not agree, and prints the `torso_q_age` for
-  `--torso-q-age-ms`. Do not run `calibrate` between the recordings and this command. To check it, start `run` again, record the robot on
-  the line once more and run the command without `--write`: what is left should be about 1 degree and 1 cm.
+  Without `--write` it only reports. It says where the robot stood in each recording (compare: a few centimetres off means that something is
+  wrong), refuses a lifted foot or a distance more than 15 cm from `--toes`, says when the recordings do not agree, and prints the
+  `torso_q_age` for `--torso-q-age-ms`. `the torso was turned too little`: record again, turning it further. Do not run `calibrate` between the
+  recordings and this command. To check it, start `run` again, record the robot on the line once more and run the command with that one
+  recording and without `--write`: what is left should be about 1 degree and 1 cm.
 
 Expect a heading error of about 1 degree (2-3 in a bad case): a toe 3 mm off the line or a leg encoder 0.3 degrees off is that much.
 Later `calibrate`s (the table moved) keep this result; `calibrate --recalibrate-torso` drops it. With a pelvis rigid body
