@@ -30,6 +30,7 @@ Actor -> joint targets. The same classes run in scripts/main/live_mujoco.py.
 from __future__ import annotations
 
 import json
+import socket
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -45,7 +46,7 @@ from pingpong.deploy.library import SwingLibrary
 from pingpong.deploy.observation import ObsHistory, build_obs, forward_xy, layout, ref_lookahead
 from pingpong.deploy.pelvis_height import LegFK
 from pingpong.deploy.pelvis_track import PelvisTrack
-from pingpong.deploy.perception import END, START, Perception
+from pingpong.deploy.perception import END, START, Perception, encode_joints
 from pingpong.deploy.manual_plans import ManualPipeline, racket_report
 from pingpong.deploy.script_plans import ScriptPipeline
 from pingpong.deploy.ball_markers import DETECTOR
@@ -268,6 +269,7 @@ class PingPongRuntime:
         self._rec_state = deque()  # pose record: (t, leg angles + gravity) of the latest steps
         self.n_msgs = self.n_pelvis_msgs = 0  # perception messages received, and those with the pose (the stale-pose watchdog's diagnosis)
         self.n_wrong_body = 0  # messages with only the other rigid body (pose_body)
+        self._joints_to, self._joints_sent = None, -np.inf  # a viewer on the Motive PC asks for the joint angles: (socket, address)
         self._own_body_t = None  # when the last message with this player's rigid body arrived (capture time)
         self._wrong_warned = -np.inf
         self.shot_t0 = None
@@ -322,6 +324,7 @@ class PingPongRuntime:
         """One perception message: the pelvis pose, and the incoming ball's samples and shot events."""
         self.n_frames += 1
         self.n_msgs += 1
+        self._joints_to = getattr(m, "reply", None)
         self._on_pose(m)
         if self.cfg.script_plans or self.cfg.manual_port:  # shadow swings, manual planner: no ball is played
             return
@@ -408,6 +411,18 @@ class PingPongRuntime:
                 self.pose_rows.append(row + self._rec_state_at(r[0]))
             self._rec_pending = keep
 
+    def _send_joints(self, now, q, gravity_b):
+        """The joint angles and the gravity direction back to the Motive PC, while its viewer is open (25 times a second): for looking
+        only, whatever goes wrong here is not the player's problem."""
+        if now - self._joints_sent < 0.038 and now >= self._joints_sent:
+            return
+        self._joints_sent = now
+        try:
+            sock, addr = self._joints_to
+            sock.sendto(encode_joints(self.lib.joint_names, q, gravity_b), getattr(socket, "MSG_DONTWAIT", 0), addr)
+        except Exception:  # noqa: BLE001
+            self._joints_to = None
+
     def _rec_state_at(self, t):
         """The leg angles and the gravity direction at time t, between the steps around it (as the waist angles); nulls without them."""
         st = self._rec_state
@@ -491,6 +506,8 @@ class PingPongRuntime:
         order; ang_vel_b: the pelvis angular velocity and gravity_b: the gravity direction, both in the pelvis frame (the IMU).
         Returns (obs, info); obs is None while no pelvis pose has arrived."""
         events = []
+        if self._joints_to is not None:
+            self._send_joints(now, q, gravity_b)
         self._on_joints(now, q, gravity_b)  # (torso: this step's angles turn the waiting torso samples into pelvis samples)
         if self.cfg.script_plans:
             self._script_tick(now)

@@ -24,7 +24,8 @@ rigid body in Motive changed, `calibrate --recalibrate-torso` starts again. With
 
 `run` refuses to start when the two calibrations do not describe the same table (one is older than the table's last move, or both robots
 were calibrated at the same end). A robot that cannot be reached does not stop the other one's stream. Status every 2 s, a line per robot.
-`run --view` also sends a copy to scripts/deploy/rviz_viewer.py (RViz on this PC); the robots' streams never wait for it.
+`run --view` also sends a copy to scripts/deploy/mujoco_viewer.py (a 3D window on this PC: the table, each robot, the ball); the robots'
+streams never wait for it.
 Needs Python 3.8+, numpy and PyYAML."""
 
 import argparse
@@ -182,6 +183,8 @@ class Robot:
         T = config.table()["table"]
         if self.perc.table_moved:
             return "TABLE MOVED"
+        if self.rough:
+            return "ROUGH torso mount"
         return "ON THE OTHER SIDE" if self.pose is not None and self.pose[1][0] > T["near_edge_x"] + T["length"] / 2 else ""
 
     def status(self):
@@ -385,11 +388,16 @@ def run(stream, motive, robots, a):
     if a.view:
         host, _, port = a.view.rpartition(":")
         view = ViewSender(host or "127.0.0.1", int(port), [r.perc.frame for r in robots], [r.name for r in robots])
-        print(f"a copy for the viewer goes to {a.view} whenever scripts/deploy/rviz_viewer.py is running", flush=True)
+        print(f"a copy for the viewer goes to {a.view} whenever scripts/deploy/mujoco_viewer.py is running", flush=True)
     t_status, n_last, busy, told = time.perf_counter(), 0, [], False
     for fr, t in stream.frames():
         raw = [r.play(fr, t, (view, i) if view else None) for i, r in enumerate(robots)]
         if view:  # (after both robots' messages are out)
+            for i, r in enumerate(robots):
+                r.tx.want_joints = view.connected
+                j = r.tx.replies() if view.connected else None
+                if j is not None:
+                    view.joints(i, j, t)
             view.frame(raw[0], robots[0].perc.last_candidates[0], t)
         now = time.perf_counter()
         busy.append(now - t)
@@ -424,7 +432,7 @@ def main(argv=None):
     ap.add_argument("--seconds", type=float, default=5.0, help="check: how long to listen")
     ap.add_argument("--status-every", type=float, default=2.0)
     ap.add_argument("--view", nargs="?", const=f"127.0.0.1:{VIEW_PORT}", default=None, metavar="HOST:PORT", help="run: also send a copy to "
-                    "scripts/deploy/rviz_viewer.py (default %(const)s, this PC)")
+                    "scripts/deploy/mujoco_viewer.py (default %(const)s, this PC)")
     a = ap.parse_args(argv)
     robots = []
     try:

@@ -187,6 +187,8 @@ class MocapReceiver:
         if f is None:
             self.n_bad += 1
             return
+        if addr is not None and getattr(f, "want_joints", False):  # the sender has a viewer open: where the player's joint angles go
+            f.reply = (self.sock, addr)
         if self.clock_map is not None and not f.world_clock:
             t = self.clock_map(f.t_src, f.t)
             self.jitter.append(abs(f.t - t))

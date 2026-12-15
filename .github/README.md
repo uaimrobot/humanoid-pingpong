@@ -106,7 +106,7 @@ No stickers on the pelvis. The names, addresses and calibration files are in `co
 ```
 git clone -b version-1 https://github.com/uaimrobot/humanoid-pingpong.git
 cd humanoid-pingpong
-py -3.12 -m pip install numpy pyyaml
+py -3.12 -m pip install numpy pyyaml mujoco        # mujoco: for the 3D window only
 ```
 
 **On the Motive PC** (write `py -3.12` for `python` on Windows):
@@ -115,8 +115,24 @@ py -3.12 -m pip install numpy pyyaml
 python scripts/deploy/run_motive_pc.py check        # 1. the frame rate and every rigid body by name; sends nothing
 python scripts/deploy/run_motive_pc.py calibrate    # 2. both robots at home, still, upright, facing the table (--robot robot_1: one robot)
 #                                                        3. toes on the line, once per robot: see below
-python scripts/deploy/run_motive_pc.py run          # 4. play (--robot robot_1: one robot)
+python scripts/deploy/run_motive_pc.py run --view   # 4. send to the robots (--robot robot_1: one robot; --view: also to the window below)
+python scripts/deploy/mujoco_viewer.py --toes 0.40  #    in a second terminal: the 3D window, to see that everything is where it really is
 ```
+
+**Seeing it.** `mujoco_viewer.py` draws the table, its stickers (green), each robot's zero point on the floor, the robot with its torso_link and
+pelvis axes, and the ball; `--toes 0.40` draws the tape line, `--look 1` starts close to robot 1. The pelvis and the legs need the robot's
+own joint angles: its player sends them back while the window is open, so start it on the robot without torque (`--dry-run --pose-body torso`).
+Compare the numbers in the corner with a tape measure, the robot standing on the floor:
+
+| In the window | Right when |
+|---|---|
+| toes to table edge | what the tape measure says, within about 1 cm, left and right |
+| soles above floor | within about 10 mm of 0 |
+| tilt, Motive vs IMU | below about 2 degrees |
+| pelvis heading | the toes equally far from the table: within about 2 degrees of 0 |
+
+With the rough mount after step 2 they may be several centimetres and degrees off. After step 3 they should agree; check with the toes at
+another distance than the one calibrated with.
 
 **3. Toes on the line** (once per robot, again whenever its torso stickers or its rigid body in Motive change). Motive sees the stickers, not
 the robot's skeleton, so after step 2 the program only knows roughly how the torso sits behind them and says `ROUGH ... do NOT play with it`.
@@ -126,7 +142,7 @@ The robot's own joint angles give the rest while its feet are in a known place:
   edge, at both ends of the line. Mark the point where the table's centre line crosses the tape.
 - Place the robot facing the table: **both toe tips touching the line**, both soles flat, feet about straight and 25-30 cm apart, the mark
   in the middle between them. It can hang in the gantry with limp legs as long as both soles lie flat.
-- With `run` going on the Motive PC, record 20 s **on the robot** (no torque). Stand clear for the first 10 s, then turn its torso slowly
+- With `run` (or `run --view`) going on the Motive PC, record 20 s **on the robot** (no torque). Stand clear for the first 10 s, then turn its torso slowly
   left and right by hand without moving the feet (this measures the timing):
   ```bash
   python scripts/run_pingpong.py -c g1_pingpong_real --checkpoint $CK --dry-run --pose-body torso --pose-record toes_1.json --max-seconds 20

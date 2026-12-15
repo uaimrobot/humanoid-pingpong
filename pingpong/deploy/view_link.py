@@ -1,4 +1,4 @@
-"""The link from run_motive_pc.py to a viewer (scripts/deploy/rviz_viewer.py): a copy of what it sends the robots, for looking at.
+"""The link from run_motive_pc.py to a viewer (scripts/deploy/mujoco_viewer.py): a copy of what it sends the robots, for looking at.
 
     ViewSender   in run_motive_pc.py (--view): connects to the viewer, whenever one is there, and sends it at most `hz` messages a second
     ViewReceiver in the viewer: listens, one connection at a time, poll() gives the messages
@@ -10,7 +10,8 @@ messages are thrown away.
 A message is one line of JSON, positions in the table frame of the FIRST robot (m; quaternions x y z w):
     table    {origin, R (3 x 3): that table frame in Motive's coordinates, length, width, height}
     markers  the table's stickers      loose  every unlabeled marker      balls  the ball candidates' centres
-    robots   [{name, home [x, y, yaw], torso [position, quaternion] or null when not tracked, pelvis (the same), note}]
+    robots   [{name, home [x, y, yaw], torso [position, quaternion] or null when not tracked, pelvis (the same), note, joints {names, q,
+             gravity} or null: the robot's own joint angles and gravity direction, from its player while that runs}]
     samples  the ball samples sent to a player since the last message: [robot's index, shot id, x, y, z]"""
 
 from __future__ import annotations
@@ -44,6 +45,7 @@ class ViewSender:
         self.table = dict(origin=_r(D.origin), R=np.asarray(D.R, float).tolist(), length=D.length, width=D.width, height=D.table_height)
         self.homes = [_r([p[0], p[1], np.arctan2(R[1, 0], R[0, 0])]) for R, p in self.to_view]
         self.last = [{} for _ in frames]  # robot -> body -> (position, rotation, time)
+        self.last_joints = [(None, -np.inf) for _ in frames]  # robot -> (decode_joints(), time)
         self.samples, self.balls, self.markers, self.loose, self.notes = [], [], None, [], [""] * len(frames)
         self.t_sent, self.n_sent, self.n_dropped, self.connected, self.stop = -np.inf, 0, 0, False, False
         self.q = queue.Queue(maxsize=2)
@@ -62,6 +64,10 @@ class ViewSender:
         if m.ball is not None:
             self.samples.append((i, m.shot_id, m.ball))
 
+    def joints(self, i, d, t):
+        """The joint angles robot i's player sent back (perception.decode_joints) at time t."""
+        self.last_joints[i] = (d, t)
+
     def frame(self, f, balls, t):
         """The raw frame f (as the first robot's perception got it), its ball candidates' centres (the first robot's frame), the time."""
         if not self.connected:
@@ -75,7 +81,8 @@ class ViewSender:
         if t - self.t_sent < self.period:
             return
         self.t_sent = t
-        snap = (t, [dict(b) for b in self.last], self.samples, self.balls, self.markers, self.loose, list(self.notes))
+        snap = (t, [dict(b) for b in self.last], self.samples, self.balls, self.markers, self.loose, list(self.notes),
+                list(self.last_joints))
         try:
             self.q.put_nowait(snap)
             self.samples, self.balls = [], []
@@ -83,11 +90,12 @@ class ViewSender:
             self.n_dropped += 1
             del self.samples[:-600]
 
-    def encode(self, t, last, samples, balls, markers, loose, notes):
+    def encode(self, t, last, samples, balls, markers, loose, notes, joints):
         robots = []
-        for (R, p), b, name, home, note in zip(self.to_view, last, self.names, self.homes, notes):
+        for (R, p), b, name, home, note, (jn, tj) in zip(self.to_view, last, self.names, self.homes, notes, joints):
             body = lambda k: None if k not in b or t - b[k][2] > SEEN else [_r(p + R @ b[k][0]), _r(mat_to_quat_xyzw(R @ b[k][1]))]  # noqa: B023,E731
-            robots.append(dict(name=name, home=home, torso=body("torso"), pelvis=body("pelvis"), note=note))
+            robots.append(dict(name=name, home=home, torso=body("torso"), pelvis=body("pelvis"), note=note,
+                               joints=jn if t - tj < SEEN else None))
         room = lambda P: [] if P is None or not len(P) else _r(self.base.point(P))  # noqa: E731
         d = dict(t=t, table=self.table, markers=room(markers), loose=room(loose), balls=_r(balls) if len(balls) else [], robots=robots,
                  samples=[[i, int(s), *_r(self.to_view[i][1] + self.to_view[i][0] @ x)] for i, s, x in samples])
