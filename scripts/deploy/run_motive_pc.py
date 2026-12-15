@@ -141,6 +141,10 @@ class Robot:
         d = json.loads(Path(path).read_text())
         frame = TableFrame.from_dict(d)
         self.say(f"table frame: {frame.describe()} ({path})")
+        T = config.table()["table"]
+        if frame.width is not None and abs(frame.width - T["width"]) > 0.2:  # (made before calibrate() refused a robot beside the table)
+            raise SetupError(f"{self.name}: its calibration has the table turned by 90 deg ({frame.width:.2f} m wide): the robot stood beside the long "
+                             f"side. Stand it behind a short side and run `calibrate --robot {self.name}` again")
         if self.r["pelvis"]:
             describe_pivot(frame, path, self.say)
         self.rough = bool(self.r["torso"] and (d.get("torso_rough") or frame.torso_rotation is None))

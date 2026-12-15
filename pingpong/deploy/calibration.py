@@ -212,6 +212,32 @@ def turned(B, deg):
     return (np.eye(3) if B is None else B) @ np.array([[c, -s_, 0.0], [s_, c, 0.0], [0.0, 0.0, 1.0]])
 
 
+BESIDE = 0.2  # m: a robot this far in front of the table's end line stands beside the table, not behind it
+
+
+def robots_end(P, robot, length, width, up):
+    """The corners P (3 or 4) of the robot's own SHORT side, and the others. Never a long side: a robot standing beside the table is
+    refused (the two corners nearest to it would be a long side's, and the whole table would be turned by 90 deg: the lab, 2026-12-15)."""
+    flat = lambda v: v - np.multiply.outer(v @ up, up)  # noqa: E731
+    P = np.asarray(P, float)
+    if len(P) == 3:  # the corner opposite to the one with the right angle is missing: complete the rectangle
+        v = int(np.argmin([abs(flat(P[(i + 1) % 3] - P[i]) @ flat(P[(i + 2) % 3] - P[i])) for i in range(3)]))
+        P = np.vstack([P, P[(v + 1) % 3] + P[(v + 2) % 3] - P[v]])
+    # its short sides: the corner one table width away from the first one, and the two others
+    d = np.linalg.norm(flat(P[1:] - P[0]), axis=1)
+    k = 1 + int(np.argmin(np.abs(d - width)))
+    A, B = P[[0, k]], P[[i for i in (1, 2, 3) if i != k]]
+    if np.linalg.norm(flat(A.mean(0) - robot)) > np.linalg.norm(flat(B.mean(0) - robot)):
+        A, B = B, A
+    along = flat(A.mean(0) - B.mean(0))
+    along /= np.linalg.norm(along)
+    behind = float((robot - A.mean(0)) @ along)  # m behind the end line (> 0: where it plays)
+    if behind < -BESIDE:
+        raise ValueError(f"the robot stands BESIDE the table's long side, {-behind:.2f} m in front of the nearer end line: put it behind a SHORT side "
+                         f"(the {width:g} m one), about 0.45 m back from the middle, facing the table")
+    return A, B
+
+
 def calibrate(frames, marker_height=0.0, near_edge_x=0.45, up=(0.0, 0.0, 1.0), table=None, pelvis_heading_zero=False):
     """TableFrame from recorded MocapFrames (with the pelvis visible): from the table rigid body's markers when the frames carry them,
     else from the static unlabeled markers. The corners are found among them by the table's size (table: config.table()["table"]);
@@ -233,8 +259,7 @@ def calibrate(frames, marker_height=0.0, near_edge_x=0.45, up=(0.0, 0.0, 1.0), t
     pelvis = np.mean(pel, axis=0)
     up = np.asarray(up, float) / np.linalg.norm(up)
     horiz = lambda v: v - (v @ up) * up  # noqa: E731
-    order = np.argsort([np.linalg.norm(horiz(p - pelvis)) for p in P])
-    near, far = P[order[:2]], P[order[2:]]
+    near, far = robots_end(P, pelvis, T["length"], T["width"], up)
     edge = horiz(near[1] - near[0])
     edge /= np.linalg.norm(edge)
     mid = near.mean(0)
