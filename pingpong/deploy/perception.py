@@ -242,13 +242,18 @@ class Perception:
 JOINTS_MAGIC = b"PPJ1"  # the robot's joint angles on their way back, for the viewer only
 
 
-def encode_joints(names, q, gravity_b):
-    return JOINTS_MAGIC + json.dumps(dict(names=list(names), q=[round(float(v), 4) for v in q], gravity=[round(float(v), 4) for v in gravity_b]),
-                                     separators=(",", ":")).encode()
+def encode_joints(names, q, gravity_b, plan=None):
+    """plan: the swing being played, {p: the paddle face's centre at the hit, n: its normal (this robot's table frame), tts: s until the hit
+    (negative after it), swing: its name}, or None while the robot waits for a ball."""
+    d = dict(names=list(names), q=[round(float(v), 4) for v in q], gravity=[round(float(v), 4) for v in gravity_b])
+    if plan is not None:
+        d["plan"] = dict(p=[round(float(v), 4) for v in plan["p"]], n=[round(float(v), 4) for v in plan["n"]], tts=round(float(plan["tts"]), 3),
+                         swing=str(plan["swing"]))
+    return JOINTS_MAGIC + json.dumps(d, separators=(",", ":")).encode()
 
 
 def decode_joints(data):
-    """{names, q, gravity} or None."""
+    """{names, q, gravity (, plan)} or None."""
     if data[:4] != JOINTS_MAGIC:
         return None
     try:

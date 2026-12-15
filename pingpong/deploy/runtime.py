@@ -52,7 +52,7 @@ from pingpong.deploy.script_plans import ScriptPipeline
 from pingpong.deploy.ball_markers import DETECTOR
 from pingpong.deploy.body_fk import BodyFK
 from pingpong.deploy.shot_detector import ShotDetector
-from pingpong.deploy.swing_clock import WAIT, SwingClock
+from pingpong.deploy.swing_clock import SWING, WAIT, SwingClock
 from pingpong.deploy.table_frame import mat_to_quat_xyzw
 from pingpong.deploy.toe_line import leg_joints
 from pingpong.deploy.torso_pose import TorsoToPelvis
@@ -412,12 +412,15 @@ class PingPongRuntime:
             self._rec_pending = keep
 
     def _send_joints(self, now, q, gravity_b):
-        """The joint angles and the gravity direction back to the Motive PC, every control step while its viewer is open (1 kB, 0.02 ms):
-        for looking only, whatever goes wrong here is not the player's problem."""
+        """The joint angles, the gravity direction and the swing's planned hit back to the Motive PC, every control step while its viewer is
+        open (1 kB, 0.03 ms): for looking only. It reads the swing clock and changes nothing; whatever goes wrong here is not the
+        player's problem."""
         self._joints_sent = now
         try:
             sock, addr = self._joints_to
-            sock.sendto(encode_joints(self.lib.joint_names, q, gravity_b), getattr(socket, "MSG_DONTWAIT", 0), addr)
+            sw = self.swing
+            plan = dict(p=sw.tp, n=sw.tn, tts=sw.time_to_strike, swing=self.lib.names[sw.clip]) if sw.mode == SWING else None
+            sock.sendto(encode_joints(self.lib.joint_names, q, gravity_b, plan), getattr(socket, "MSG_DONTWAIT", 0), addr)
         except Exception:  # noqa: BLE001
             self._joints_to = None
 

@@ -6,7 +6,9 @@
 
 What it shows: the table with the net, its corner stickers as Motive sees them (green); each robot's zero point on the floor with its x
 (red, toward the opponent), y (green, left) and z (blue, up); the robot with its torso_link and pelvis axes; the ball. --toes draws the tape
-line that far (m) from each robot's table edge.
+line that far (m) from each robot's table edge. While a robot swings: the planned hit, a purple disc of the paddle's size where its planner wants
+the paddle at the hit, as it should be turned; it moves when the planner re-plans, stays for a moment after the hit, and then says how
+close the paddle came (the closest within 0.1 s of the hit, as analyze_shots.py measures it; no better than the calibration is).
 
 torso_link comes from Motive (the stickers + the calibrated mount). The PELVIS and the legs need the robot's own joint angles: its player
 sends them back while this window is open, so start it on the robot, without torque:
@@ -45,6 +47,9 @@ from pingpong.deploy.view_link import PORT, ViewReceiver  # noqa: E402
 N_ROBOTS = 2
 COLORS = ((0.25, 0.55, 0.95), (0.95, 0.70, 0.20))  # robot 1 blue, robot 2 yellow
 LOST = (0.85, 0.15, 0.15)
+PLAN = (0.75, 0.10, 0.85)  # the planned hit
+PLAN_STAYS, AT_HIT = 1.5, 0.1  # s: the planned hit stays this long after it; the paddle's closest approach is looked for this close to it
+PADDLE = "right_paddle_face"
 SOLID, GUESSED = 0.45, 0.12  # how solid the robot is drawn (its axes are inside it), and its legs while their angles are unknown
 SILENT = 1.0  # s without a message: said in the window
 AVERAGE = 60  # messages (1 s) whose middle value the numbers are
@@ -129,6 +134,7 @@ class Picture:
         self.toes, self.msg, self.t_msg = toes, None, None
         self.torso_fk, self.stand = BodyFK([TORSO_BODY]), ToeStand()
         self.waist = self.torso_fk.joints(TORSO_BODY)
+        self.plan = {}  # robot -> the planned hit: p, n, tts, swing, t (when that came), path [(tts, the paddle's centre)], miss (m)
         self.poses, self.pelvis, self.num, self.trail = {}, {}, {}, (None, 0, [])  # (robot, body) -> pose; robot -> numbers of the last second
         name = lambda kind, n: mujoco.mj_name2id(self.m, kind, n)  # noqa: E731
         self.free, self.adr, self.geoms, self.upper = [], [], [], []
@@ -165,6 +171,29 @@ class Picture:
             elif i in self.num and r["joints"] is None:
                 del self.num[i]
         self.draw_robots(d)
+        for i, r in enumerate(d["robots"][:N_ROBOTS]):
+            self._planned(i, r.get("plan") if i in self.pelvis else None, now)
+
+    def _planned(self, i, plan, now):
+        """The planned hit of the swing robot i plays, and how close its paddle came."""
+        s = self.plan.get(i)
+        if plan is not None:
+            if s is None or s["over"] or plan["tts"] > s["tts"] + 0.5:
+                s = self.plan[i] = dict(path=[], miss=None, over=False)
+            s.update(p=np.array(plan["p"]), n=np.array(plan["n"]), tts=plan["tts"], swing=plan["swing"], t=now)
+            if abs(plan["tts"]) <= AT_HIT + 0.05:
+                s["path"].append((plan["tts"], self.d.body(f"r{i}_{PADDLE}").xpos.copy()))
+        if s is None:
+            return
+        s["over"] = s["over"] or plan is None
+        if s["miss"] is None and len(s["path"]) > 1 and s["path"][0][0] > 0 and (s["over"] or s["tts"] <= -AT_HIT):
+            at, P = np.array([x[0] for x in s["path"]]), np.array([x[1] for x in s["path"]])
+            if at[-1] <= 0:
+                g = np.linspace(max(at[-1], -AT_HIT), min(at[0], AT_HIT), 200)
+                P = np.stack([np.interp(-g, -at, P[:, k]) for k in range(3)], 1)  # (at falls with time)
+                s["miss"] = float(np.linalg.norm(P - s["p"], axis=1).min())
+        if now - s["t"] > PLAN_STAYS or (s["over"] and s["tts"] > 0):  # (dropped before its hit)
+            del self.plan[i]
 
     def own(self, r, p, R):
         """A pose of the picture (the first robot's frame) in robot r's own table frame."""
@@ -270,6 +299,14 @@ class Picture:
                 axes(self.pelvis[i][0], self.pelvis[i][1], 0.24, 0.013, "pelvis", at=(0.24, 0, -0.07))
             add(G.mjGEOM_SPHERE, (0.001,), p + [0, 0, 0.65], (1, 1, 1, 1), label=r["name"] + (" NOT TRACKED" if r[body] is None or silent else "")
                 + (f": {r['note']}" if r["note"] else ""))
+            s = self.plan.get(i)
+            if s is not None and not silent:
+                z = s["n"] / max(np.linalg.norm(s["n"]), 1e-9)
+                x = np.cross([0.0, 0.0, 1.0], z) if abs(z[2]) < 0.9 else np.cross([1.0, 0.0, 0.0], z)
+                x /= np.linalg.norm(x)
+                add(G.mjGEOM_CYLINDER, (0.075, 0.003), s["p"], (*PLAN, 0.6), np.array([x, np.cross(z, x), z]).T)
+                add(G.mjGEOM_SPHERE, (0.012,), s["p"], (*PLAN, 1.0), label=f"{s['swing']}: hit in {s['tts']:.2f} s" if s["tts"] > 0 else
+                    "planned hit" + ("" if s["miss"] is None else f": the paddle passed {100 * s['miss']:.1f} cm from it"))
         for pts, size, c in ((d["markers"], 0.012, (0.1, 0.9, 0.2, 1)), (d["balls"], 0.02, (1.0, 0.45, 0.0, 1)), (self.trail[2][-120:], 0.006, (1.0, 0.45, 0.0, 0.6))):
             for p in pts:
                 add(G.mjGEOM_SPHERE, (size,), p, c)

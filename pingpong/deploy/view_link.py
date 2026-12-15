@@ -11,7 +11,8 @@ A message is one line of JSON, positions in the table frame of the FIRST robot (
     table    {origin, R (3 x 3): that table frame in Motive's coordinates, length, width, height}
     markers  the table's stickers      loose  every unlabeled marker      balls  the ball candidates' centres
     robots   [{name, home [x, y, yaw], torso [position, quaternion] or null when not tracked, pelvis (the same), note, joints {names, q,
-             gravity} or null: the robot's own joint angles and gravity direction, from its player while that runs}]
+             gravity} or null: the robot's own joint angles and gravity direction, from its player while that runs, plan {p, n, tts, swing}
+             or null: the swing it is playing, where its planner wants the paddle face at the hit (perception.encode_joints)}]
     samples  the ball samples sent to a player since the last message: [robot's index, shot id, x, y, z]
 
 While a robot's joint angles come, its torso is the one of THEIR instant, not the newest (2026-12-15): the waist turns up to 280 deg/s in a
@@ -117,7 +118,10 @@ class ViewSender:
         robots = []
         for (R, p), b, name, home, note, jn in zip(self.to_view, last, self.names, self.homes, notes, joints):
             body = lambda k: None if k not in b or t - b[k][2] > SEEN else [_r(p + R @ b[k][0]), _r(mat_to_quat_xyzw(R @ b[k][1]))]  # noqa: B023,E731
-            robots.append(dict(name=name, home=home, torso=body("torso"), pelvis=body("pelvis"), note=note,
+            plan = jn.get("plan") if jn else None
+            if plan is not None:
+                plan = {**plan, "p": _r(p + R @ np.asarray(plan["p"], float)), "n": _r(R @ np.asarray(plan["n"], float))}
+            robots.append(dict(name=name, plan=plan, home=home, torso=body("torso"), pelvis=body("pelvis"), note=note,
                                joints=jn))
         room = lambda P: [] if P is None or not len(P) else _r(self.base.point(P))  # noqa: E731
         d = dict(t=t, table=self.table, markers=room(markers), loose=room(loose), balls=_r(balls) if len(balls) else [], robots=robots,

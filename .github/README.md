@@ -123,7 +123,9 @@ python scripts/deploy/mujoco_viewer.py --toes 0.40  #    in a second terminal: t
 pelvis axes, and the ball; `--toes 0.40` draws the tape line, `--look 1` starts close to robot 1. The pelvis and the legs need the robot's
 own joint angles: its player sends them back while the window is open, so start it on the robot without torque (`--dry-run --pose-body torso`).
 The same works while it plays: every control step the player sends its joint angles (1 kB, 0.02 ms, it never waits for the PC), and the window
-shows the robot's real motion, swings included, with the ball. It only shows: closing or opening it changes nothing for the robot.
+shows the robot's real motion, swings included, with the ball. A purple disc is the planned hit: where the planner wants the paddle, turned as
+it should be. It moves with the re-plans and stays 1.5 s after the hit with how close the paddle came (no better than the calibration).
+It only shows: closing or opening the window changes nothing for the robot.
 Compare the numbers in the corner with a tape measure, the robot standing on the floor:
 
 | In the window | Right when |
