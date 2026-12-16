@@ -49,7 +49,8 @@ sys.path.insert(0, str(ROOT))
 from pingpong.deploy.table_frame import mat_to_quat_xyzw, quat_xyzw_to_mat  # noqa: E402
 from pingpong.deploy.torso_pose import TORSO_BODY  # noqa: E402
 from pingpong.deploy.body_fk import BodyFK  # noqa: E402
-from pingpong.deploy.toe_line import ToeStand  # noqa: E402
+from pingpong.deploy.pelvis_height import FLAT_DEG  # noqa: E402
+from pingpong.deploy.toe_line import SOLES_TOL, ToeStand  # noqa: E402
 
 SPEED_BINS = (0.0, 0.3, 1.0, 3.0, np.inf)  # rad/s of the waist (its fastest joint)
 FEET_STILL = 0.004  # m: --toes: a frame whose feet are this far from where they stood relative to each other is left out (a foot moved)
@@ -98,9 +99,12 @@ def feet_rows(d, path, toes, centre):
         rel.append(s.rel)
         info.append(s)
     if not got or len(out) < 0.5 * len(got):
-        t, dz = (np.median([max(s.tilt) for s in info]), np.median([abs(s.dz) for s in info])) if info else (np.nan, np.nan)
-        raise ValueError(f"{path}: both feet flat on the floor in only {len(out)} of {len(got)} frames (median: a sole {t:.1f} deg from level, "
-                         f"{1000 * dz:.0f} mm between the soles' heights). Put both soles flat on the floor and record again")
+        if not info:
+            raise ValueError(f"{path}: no frame with leg angles in it: record again")
+        (tl, tr), dz = np.median([s.tilt for s in info], axis=0), np.median([s.dz for s in info])
+        raise ValueError(f"{path}: both feet flat on the floor in only {len(out)} of {len(got)} frames. Median: left sole {tl:.1f} deg and right sole "
+                         f"{tr:.1f} deg from level ({FLAT_DEG:g} allowed), the {'left' if dz > 0 else 'right'} one {1000 * abs(dz):.0f} mm higher "
+                         f"({1000 * SOLES_TOL:.0f} allowed). Put both soles flat on the floor and record again")
     dev = np.linalg.norm(np.array(rel) - np.median(rel, axis=0), axis=1)
     keep = dev < FEET_STILL
     if keep.mean() < 0.5:

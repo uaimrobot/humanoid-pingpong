@@ -27,7 +27,10 @@ from types import SimpleNamespace
 import numpy as np
 
 from pingpong import config
-from pingpong.deploy.pelvis_height import FEET, FLAT_DEG, FLAT_TOL, LegFK
+from pingpong.deploy.pelvis_height import FEET, FLAT_DEG, LegFK
+
+SOLES_TOL = 0.010  # m: the soles may differ this much in height. The real robot standing on both feet shows 4 mm (p95 7, its logs of
+# 2026-11): its encoders, its IMU, the floor. A foot really 10 mm up costs 5 mm of height, and nothing in heading, forward or sideways
 
 
 def leg_joints(fk):
@@ -102,6 +105,6 @@ class ToeStand:
         mid = Rz @ (0.5 * (tip[l] + tip[r]))
         pos = np.array([self.near_edge_x - toes - front(l, a)[0], centre - mid[1], -float(np.mean(low))])
         rel = pose[r][1].T @ (pose[l][0] - pose[r][0])
-        return SimpleNamespace(pos=pos, R=R, flat=bool(abs(low[0] - low[1]) <= FLAT_TOL and max(tilt) <= FLAT_DEG), tilt=tuple(map(float, tilt)),
+        return SimpleNamespace(pos=pos, R=R, flat=bool(abs(low[0] - low[1]) <= SOLES_TOL and max(tilt) <= FLAT_DEG), tilt=tuple(map(float, tilt)),
                                dz=float(low[0] - low[1]), foot_turn=float(np.degrees(np.mean(yaw) + a)),
                                apart=float(abs((Rz @ (tip[l] - tip[r]))[1])), rel=rel)
