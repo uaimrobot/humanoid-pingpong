@@ -146,14 +146,17 @@ The robot's own joint angles give the rest while its feet are in a known place:
   both ends of the line, the two must be equal. The distance itself need not be exact.
 - **The rope must carry the robot before the player starts: it goes limp, also with `--dry-run`** (the start switches Unitree's own standing off).
 - Place the robot anywhere along the line, facing the table: **both toe tips touching the line**, both soles flat, feet about straight and
-  25-30 cm apart. It can hang in the gantry with limp legs as long as both soles lie flat.
-- With `run` (or `run --view`) going on the Motive PC, record 20 s **on the robot** (no torque). Stand clear for the first 10 s, then turn its torso
-  slowly by hand, about 30 degrees to the left and to the right, without moving the feet. From this the program finds where the robot
-  stands (its distance from the table, and how far left or right: the stickers go round the waist) and the timing:
+  25-30 cm apart. It can hang in the gantry with limp legs as long as both soles lie flat. The direction comes only from the toes: one toe 5 mm
+  off is more than 1 degree. Easiest: lay a straight board along the line and push both toes against it.
+- With `run` (or `run --view`) going on the Motive PC, record 30 s **on the robot** (no torque). Stand clear for the first 10 s (direction and
+  height come from this part), then turn its torso slowly by hand, about 30 degrees to the left and to the right. From this the program finds
+  where the robot stands (its distance from the table, and how far left or right: the stickers go round the waist). Let someone hold the hips:
+  limp feet that slide a centimetre or two do no harm to the place, but the timing can only be measured when they stay:
   ```bash
-  python scripts/run_pingpong.py -c g1_pingpong_real --checkpoint $CK --dry-run --pose-body torso --pose-record toes_1.json --max-seconds 20
+  python scripts/run_pingpong.py -c g1_pingpong_real --checkpoint $CK --dry-run --pose-body torso --pose-record toes_1.json --max-seconds 30
   ```
-- Lift the robot, place it on the line again, record `toes_2.json`, then `toes_3.json`. Copy the three files from
+- Lift the robot, place it on the line again, record `toes_2.json`, then `toes_3.json`. More recordings make the direction better; these may be
+  short ones (10 s, standing still, no turning). Copy the three files from
   `RoboJuDo/logs/pingpong/` on the robot to this folder. On the Motive PC, stop `run` and:
   ```bash
   python scripts/deploy/torso_calibration.py toes_1.json toes_2.json toes_3.json --toes 0.40 --frame calibration/robot_1.json --write
