@@ -9,7 +9,8 @@ messages are thrown away.
 
 A message is one line of JSON, positions in the table frame of the FIRST robot (m; quaternions x y z w):
     table    {origin, R (3 x 3): that table frame in Motive's coordinates, length, width, height}
-    markers  the table's stickers      loose  every unlabeled marker      balls  the ball candidates' centres
+    markers  the table's stickers      loose  every unlabeled marker      balls  the ball, steadied (ball_picture.py)
+    ball     what is known of it: shot, k (stickers per frame), jitter [m] (None unless it lies still)
     robots   [{name, home [x, y, yaw], torso [position, quaternion] or null when not tracked, pelvis (the same), note, joints {names, q,
              gravity} or null: the robot's own joint angles and gravity direction, from its player while that runs, plan {p, n, tts, swing}
              or null: the swing it is playing, where its planner wants the paddle face at the hit (perception.encode_joints)}]
@@ -55,7 +56,7 @@ class ViewSender:
         self.last = [{} for _ in frames]  # robot -> body -> (position, rotation, time)
         self.torso = [deque(maxlen=60) for _ in frames]  # robot -> its torso's latest (position, rotation, time)
         self.last_joints = [deque(maxlen=6) for _ in frames]  # robot -> its latest (decode_joints(), time they were read at)
-        self.samples, self.balls, self.markers, self.loose, self.notes = [], [], None, [], [""] * len(frames)
+        self.samples, self.balls, self.markers, self.loose, self.notes = [], None, None, [], [""] * len(frames)
         self.t_sent, self.n_sent, self.n_dropped, self.connected, self.stop = -np.inf, 0, 0, False, False
         self.q = queue.Queue(maxsize=2)
         self.thread = threading.Thread(target=self._write, daemon=True)
@@ -92,13 +93,12 @@ class ViewSender:
                     return b, jn
         return b, J[-1][0]
 
-    def frame(self, f, balls, t):
-        """The raw frame f (as the first robot's perception got it), its ball candidates' centres (the first robot's frame), the time."""
+    def frame(self, f, ball, t):
+        """The raw frame f (as the first robot's perception got it), the ball (BallPicture.step(): None or its dict), the time."""
         if not self.connected:
             self.samples = []
             return
-        if len(balls):
-            self.balls = balls
+        self.balls = ball
         if f.table_markers is not None:
             self.markers = f.table_markers
         self.loose = f.markers
@@ -109,12 +109,12 @@ class ViewSender:
         snap = (t, [b for b, _ in robots], self.samples, self.balls, self.markers, self.loose, list(self.notes), [j for _, j in robots])
         try:
             self.q.put_nowait(snap)
-            self.samples, self.balls = [], []
+            self.samples = []
         except queue.Full:
             self.n_dropped += 1
             del self.samples[:-600]
 
-    def encode(self, t, last, samples, balls, markers, loose, notes, joints):
+    def encode(self, t, last, samples, ball, markers, loose, notes, joints):
         robots = []
         for (R, p), b, name, home, note, jn in zip(self.to_view, last, self.names, self.homes, notes, joints):
             body = lambda k: None if k not in b or t - b[k][2] > SEEN else [_r(p + R @ b[k][0]), _r(mat_to_quat_xyzw(R @ b[k][1]))]  # noqa: B023,E731
@@ -124,7 +124,10 @@ class ViewSender:
             robots.append(dict(name=name, plan=plan, home=home, torso=body("torso"), pelvis=body("pelvis"), note=note,
                                joints=jn))
         room = lambda P: [] if P is None or not len(P) else _r(self.base.point(P))  # noqa: E731
-        d = dict(t=t, table=self.table, markers=room(markers), loose=room(loose), balls=_r(balls) if len(balls) else [], robots=robots,
+        at = None if ball is None else self.to_view[ball["robot"]]
+        d = dict(t=t, table=self.table, markers=room(markers), loose=room(loose), balls=[] if ball is None else [_r(at[1] + at[0] @ ball["p"])],
+                 ball=None if ball is None else dict(shot=ball["shot"], k=round(ball["k"], 1), jitter=None if ball["jitter"] is None else round(ball["jitter"], 5)),
+                 robots=robots,
                  samples=[[i, int(s), *_r(self.to_view[i][1] + self.to_view[i][0] @ x)] for i, s, x in samples])
         return (json.dumps(d, separators=(",", ":")) + "\n").encode()
 

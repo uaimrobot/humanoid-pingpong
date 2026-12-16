@@ -53,6 +53,7 @@ from run_perception import (ROUGH_TORSO, LiveHeading, calibrate_frames, describe
 
 from pingpong import config  # noqa: E402
 from pingpong.deploy.ball_markers import DETECTOR, KINDS, BallMarkers  # noqa: E402
+from pingpong.deploy.ball_picture import BallPicture  # noqa: E402
 from pingpong.deploy.mocap import MocapFrame  # noqa: E402
 from pingpong.deploy.perception import Perception, PerceptionSender  # noqa: E402
 from pingpong.deploy.shot_detector import ShotDetector  # noqa: E402
@@ -62,7 +63,10 @@ from pingpong.deploy.view_link import ViewSender  # noqa: E402
 
 DEFAULT_CONFIG = ROOT / "configs" / "hardware" / "two_robots.yaml"
 MOTIVE_KEYS = dict(server="127.0.0.1", client="127.0.0.1", command_port=DEFAULT_COMMAND_PORT, up="y", table="table", latency=0.012)
-TOP_KEYS = dict(ball="stickers", marker_height=0.0, noise=0.001)
+TOP_KEYS = dict(ball="stickers", ball_min_stickers=2, marker_height=0.0, noise=0.001)
+# ball_min_stickers (ball: stickers): how many stickers of the ball a frame must show. 2 since 2026-12-16 (3 before): over 200 simulated flights the same
+# predicted arrival when the ball is seen well; when it blinks (45 % of the stickers lost) it is found 1.5-2 x sooner and 2 balls missed, not 26. One
+# sticker alone is up to 2 cm off the centre and any stray reflection looks like it
 ROBOT_KEYS = dict(torso="", pelvis="", player=None, source="", calibration=None)
 MAX_FRAME_MISMATCH = 0.02  # m: the two robots' calibrations may place the table this far apart
 
@@ -89,6 +93,8 @@ def load_config(path):
         raise SetupError(f"motive: up {motive['up']!r} is not {' or '.join(AXES)}")
     if top["ball"] not in KINDS:
         raise SetupError(f"ball {top['ball']!r} is not {' or '.join(KINDS)}")
+    if top["ball_min_stickers"] not in (2, 3, 4):
+        raise SetupError(f"ball_min_stickers {top['ball_min_stickers']!r} is not 2, 3 or 4")
     if not robots:
         raise SetupError("no robots")
     out, used = {}, {}
@@ -154,7 +160,7 @@ class Robot:
             describe_torso(frame, path, self.say)
         det = dict(DETECTOR[self.top["ball"]])
         det["line_tol"] = max(det["line_tol"], 4.0 * self.top["noise"])
-        self.perc = Perception(frame, ShotDetector(**det), ball=BallMarkers(self.top["ball"]))
+        self.perc = Perception(frame, ShotDetector(**det), ball=BallMarkers(self.top["ball_min_stickers"] if self.top["ball"] == "stickers" else self.top["ball"]))
         self.live = LiveHeading(frame, self.perc, path, keys=self.keys, tag=f"[{self.name}]")
         host, port = self.r["address"]
         try:
@@ -392,6 +398,7 @@ def run(stream, motive, robots, a):
     if a.view:
         host, _, port = a.view.rpartition(":")
         view = ViewSender(host or "127.0.0.1", int(port), [r.perc.frame for r in robots], [r.name for r in robots])
+        picture = BallPicture([r.perc for r in robots])
         print(f"a copy for the viewer goes to {a.view} whenever scripts/deploy/mujoco_viewer.py is running", flush=True)
     t_status, n_last, busy, told = time.perf_counter(), 0, [], False
     for fr, t in stream.frames():
@@ -402,7 +409,7 @@ def run(stream, motive, robots, a):
                 j = r.tx.replies() if view.connected else None
                 if j is not None:
                     view.joints(i, j, t)
-            view.frame(raw[0], robots[0].perc.last_candidates[0], t)
+            view.frame(raw[0], picture.step(raw[0].t) if view.connected else None, t)
         now = time.perf_counter()
         busy.append(now - t)
         if now - t_status >= a.status_every:

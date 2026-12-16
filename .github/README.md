@@ -126,6 +126,13 @@ The same works while it plays: every control step the player sends its joint ang
 shows the robot's real motion, swings included, with the ball. A purple disc is the planned hit: where the planner wants the paddle, turned as
 it should be. It moves with the re-plans and stays 1.5 s after the hit with how close the paddle came (no better than the calibration).
 It only shows: closing or opening the window changes nothing for the robot.
+
+**The ball.** The cameras see other stickers of it in every frame, so its raw centre jumps by some mm (faint grey dots). The window draws it steadied
+(orange): in flight by a filter that knows gravity, drag and the bounce, otherwise by averaging. The robot gets the raw centres on purpose: its own
+estimator fits the whole flight through them. A frame counts when it shows at least 2 stickers (`ball_min_stickers: 3` in `two_robots.yaml`,
+beside `ball:`, for more). To see how good the ball is, lay it on the table: the corner says `4.2 stickers, raw jitter 6.1 mm (lying still)`. More
+stickers, spread evenly, help most when it is under 3 or blinks.
+
 Compare the numbers in the corner with a tape measure, the robot standing on the floor:
 
 | In the window | Right when |

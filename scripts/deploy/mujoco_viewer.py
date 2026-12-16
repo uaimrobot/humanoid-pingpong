@@ -5,7 +5,8 @@
     python scripts/deploy/mujoco_viewer.py --toes 0.40                    # another; either one may be started first or restarted
 
 What it shows: the table with the net, its corner stickers as Motive sees them (green); each robot's zero point on the floor with its x
-(red, toward the opponent), y (green, left) and z (blue, up); the robot with its torso_link and pelvis axes; the ball. --toes draws the tape
+(red, toward the opponent), y (green, left) and z (blue, up); the robot with its torso_link and pelvis axes; the ball (steadied, ball_picture.py; the
+faint dots are the raw centres the robot gets, whose own estimator smooths them). --toes draws the tape
 line that far (m) from each robot's table edge. While a robot swings: the planned hit, a purple disc of the paddle's size where its planner wants
 the paddle at the hit, as it should be turned; it moves when the planner re-plans, stays for a moment after the hit, and then says how
 close the paddle came (the closest within 0.1 s of the hit, as analyze_shots.py measures it; no better than the calibration is).
@@ -136,6 +137,7 @@ class Picture:
         self.waist = self.torso_fk.joints(TORSO_BODY)
         self.plan = {}  # robot -> the planned hit: p, n, tts, swing, t (when that came), path [(tts, the paddle's centre)], miss (m)
         self.poses, self.pelvis, self.num, self.trail = {}, {}, {}, (None, 0, [])  # (robot, body) -> pose; robot -> numbers of the last second
+        self.path, self.flying = [], False  # the steadied ball of the latest flight at a robot
         name = lambda kind, n: mujoco.mj_name2id(self.m, kind, n)  # noqa: E731
         self.free, self.adr, self.geoms, self.upper = [], [], [], []
         for i in range(N_ROBOTS):
@@ -161,6 +163,11 @@ class Picture:
             if self.trail[:2] != (i, shot):
                 self.trail = (i, shot, [])
             self.trail[2].append(p)
+        if d["balls"] and d.get("ball") and d["ball"]["shot"]:
+            if not self.flying:
+                self.path = []
+            self.path.append(d["balls"][0])
+        self.flying = bool(d["balls"] and d.get("ball") and d["ball"]["shot"])
         for i, r in enumerate(d["robots"][:N_ROBOTS]):
             for k in ("torso", "pelvis"):
                 if r[k] is not None:
@@ -307,7 +314,8 @@ class Picture:
                 add(G.mjGEOM_CYLINDER, (0.075, 0.003), s["p"], (*PLAN, 0.6), np.array([x, np.cross(z, x), z]).T)
                 add(G.mjGEOM_SPHERE, (0.012,), s["p"], (*PLAN, 1.0), label=f"{s['swing']}: hit in {s['tts']:.2f} s" if s["tts"] > 0 else
                     "planned hit" + ("" if s["miss"] is None else f": the paddle passed {100 * s['miss']:.1f} cm from it"))
-        for pts, size, c in ((d["markers"], 0.012, (0.1, 0.9, 0.2, 1)), (d["balls"], 0.02, (1.0, 0.45, 0.0, 1)), (self.trail[2][-120:], 0.006, (1.0, 0.45, 0.0, 0.6))):
+        for pts, size, c in ((d["markers"], 0.012, (0.1, 0.9, 0.2, 1)), (d["balls"], 0.02, (1.0, 0.45, 0.0, 1)), (self.path[-120:], 0.006, (1.0, 0.45, 0.0, 0.8)),
+                             (self.trail[2][-120:], 0.004, (0.5, 0.5, 0.5, 0.35))):
             for p in pts:
                 add(G.mjGEOM_SPHERE, (size,), p, c)
 
@@ -337,6 +345,9 @@ class Picture:
                     ("  toes to table edge", f"left {v[8]:.3f}  right {v[10]:.3f} m"),
                     ("  soles above floor", f"left {1000 * v[9]:+.0f}  right {1000 * v[11]:+.0f} mm"),
                     ("  tilt, Motive vs IMU", f"{v[12]:.1f} deg")]
+        b = d.get("ball")
+        out.append(("ball", "not seen" if b is None else f"{b['k']:.1f} stickers" + (", flying at a robot" if b["shot"] else "" if b["jitter"] is None else
+                                                                                  f", raw jitter {1000 * b['jitter']:.1f} mm (lying still)")))
         return out
 
 

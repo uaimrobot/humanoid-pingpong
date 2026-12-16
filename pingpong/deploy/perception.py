@@ -98,6 +98,7 @@ class Perception:
         self.ball_k = {}  # markers per ball sample sent: {k: count} (a stickered ball: how many stickers OptiTrack sees)
         self.last_ball_k = 0  # ... of the last one
         self.last_candidates = (np.zeros((0, 3)), np.zeros(0, int))
+        self.last_points = np.zeros((0, 3))  # the last frame's unlabeled markers, table frame
         self.track_weak = bool(track_weak) and self.ball.min_markers > 1
         self.n_weak = 0  # frames the ball was followed through a weak candidate only (no sample sent)
         # calibrated: the heading with the robot facing the table, the pivot from the legs (TableFrame.pelvis_mount); given ones win
@@ -193,6 +194,7 @@ class Perception:
         lat = f.t_arrival - f.t if f.t_arrival else 0.0
         out = []
         Pt = self._no_mirror(self.frame.point(f.markers)) if len(f.markers) else np.zeros((0, 3))
+        self.last_points = Pt
         C, K = self.ball.candidates(Pt, min_markers=1 if self.track_weak else None)
         weak = K < self.ball.min_markers
         self.last_candidates = (C[~weak], K[~weak])  # this frame's ball candidates (table frame) and their marker counts, shot or not
