@@ -89,6 +89,7 @@
 !/scripts/deploy/run_motive_pc.py
 !/scripts/deploy/mujoco_viewer.py
 !/scripts/deploy/torso_calibration.py
+!/scripts/deploy/session.py
 !/scripts/deploy/pingpong.rviz
 !/scripts/deploy/g1_perception_env.yml
 !/scripts/deploy/analyze_shots.py

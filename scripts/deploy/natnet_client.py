@@ -129,6 +129,7 @@ class Frame:
     stamp_mid_exposure: int = 0
     stamp_data_received: int = 0
     stamp_transmit: int = 0
+    packet: bytes = b""  # (pingpong addition) the packet it was read from, for a recording
 
     def to_dict(self) -> dict:
         return {
@@ -560,6 +561,7 @@ class NatNetClient:
                     last_names = time.monotonic()
                 for rb in frame.rigid_bodies:
                     rb.name = self.rigid_body_names.get(rb.id, "")
+                frame.packet = payload
                 yield frame
             elif msg_id == NAT_MODELDEF:
                 self._on_model_def(payload)

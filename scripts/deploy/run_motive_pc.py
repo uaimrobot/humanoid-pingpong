@@ -26,6 +26,8 @@ rigid body in Motive changed, `calibrate --recalibrate-torso` starts again. With
 were calibrated at the same end). A robot that cannot be reached does not stop the other one's stream. Status every 2 s, a line per robot.
 `run --view` also sends a copy to scripts/deploy/mujoco_viewer.py (a 3D window on this PC: the table, each robot, the ball); the robots'
 streams never wait for it.
+`run --record` saves every run in one file, recordings/run_<date>_<time>.ppr: Motive's packets, what each robot was sent, its joint angles and
+planned hits and, after the robot has stopped, its own log (pingpong/deploy/recording.py; scripts/deploy/session.py reads it).
 Needs Python 3.8+, numpy and PyYAML."""
 
 import argparse
@@ -55,7 +57,8 @@ from pingpong import config  # noqa: E402
 from pingpong.deploy.ball_markers import DETECTOR, KINDS, BallMarkers  # noqa: E402
 from pingpong.deploy.ball_picture import BallPicture  # noqa: E402
 from pingpong.deploy.mocap import MocapFrame  # noqa: E402
-from pingpong.deploy.perception import Perception, PerceptionSender  # noqa: E402
+from pingpong.deploy.perception import JOINTS_MAGIC, Perception, PerceptionSender  # noqa: E402
+from pingpong.deploy.recording import OFFER_MAGIC, LogFetcher, Recorder, code_version  # noqa: E402
 from pingpong.deploy.shot_detector import ShotDetector  # noqa: E402
 from pingpong.deploy.table_frame import TableFrame  # noqa: E402
 from pingpong.deploy.view_link import PORT as VIEW_PORT  # noqa: E402
@@ -141,6 +144,16 @@ class Robot:
     # ---- playing ----------------------------------------------------------------------------------------------------------
     def start(self):
         """Load the calibration, start the perception and the sender."""
+        self.load()
+        host, port = self.r["address"]
+        try:
+            self.tx = PerceptionSender(host, port, source=self.r["source"])
+        except OSError as e:
+            raise SetupError(f"{self.name}: cannot send from {self.r['source']} ({e}): is `source` this PC's address on the cable to that robot?")
+        self.say(f"sending to {host}:{port}" + (f" from {self.r['source']}" if self.r["source"] else ""))
+
+    def load(self):
+        """The calibration and the perception only: nothing can be sent (session.py --play)."""
         path = self.r["calibration"]
         if not Path(path).exists():
             raise SetupError(f"{self.name}: no calibration at {path}: run `calibrate` first")
@@ -162,12 +175,6 @@ class Robot:
         det["line_tol"] = max(det["line_tol"], 4.0 * self.top["noise"])
         self.perc = Perception(frame, ShotDetector(**det), ball=BallMarkers(self.top["ball_min_stickers"] if self.top["ball"] == "stickers" else self.top["ball"]))
         self.live = LiveHeading(frame, self.perc, path, keys=self.keys, tag=f"[{self.name}]")
-        host, port = self.r["address"]
-        try:
-            self.tx = PerceptionSender(host, port, source=self.r["source"])
-        except OSError as e:
-            raise SetupError(f"{self.name}: cannot send from {self.r['source']} ({e}): is `source` this PC's address on the cable to that robot?")
-        self.say(f"sending to {host}:{port}" + (f" from {self.r['source']}" if self.r["source"] else ""))
 
     def play(self, fr, t_rx, view=None):
         """One frame to this robot's player (view: (ViewSender, this robot's index)). Returns the raw frame."""
@@ -380,6 +387,29 @@ def calibrate(stream, motive, top, robots, a):
     return 1 if failed else 0
 
 
+def recorder(robots, a):
+    """--record: the Recorder, with every robot's link tied to it."""
+    version = code_version(ROOT)
+
+    def meta():  # (read when a file begins: the calibration may have been corrected meanwhile)
+        return dict(setup=Path(a.config).read_text(encoding="utf-8"), calibration={r.name: json.loads(Path(r.r["calibration"]).read_text()) for r in robots},
+                    numbers=[r.number for r in robots], args=sys.argv[1:], version=version)
+
+    rec = Recorder(a.record, [r.name for r in robots], meta, say=lambda s: print(s, flush=True))
+    for i, r in enumerate(robots):
+        fetch = LogFetcher(rec, i, r.r["address"][0], r.r["source"])
+
+        def on_reply(b, i=i, fetch=fetch):
+            if b[:4] == JOINTS_MAGIC:
+                rec.answer(i, b)
+            elif b[:4] == OFFER_MAGIC:
+                fetch.offered(b)
+
+        r.tx.on_sent, r.tx.on_reply, r.tx.want_log = (lambda b, i=i: rec.sent(i, b)), on_reply, True
+    print(f"recording: one file per run in {rec.folder}, from the moment a robot's player starts (start it with --log)", flush=True)
+    return rec
+
+
 def run(stream, motive, robots, a):
     for r in robots:
         r.start()
@@ -400,15 +430,28 @@ def run(stream, motive, robots, a):
         view = ViewSender(host or "127.0.0.1", int(port), [r.perc.frame for r in robots], [r.name for r in robots])
         picture = BallPicture([r.perc for r in robots])
         print(f"a copy for the viewer goes to {a.view} whenever scripts/deploy/mujoco_viewer.py is running", flush=True)
+    rec = recorder(robots, a) if a.record else None
+    try:
+        play(stream, motive, robots, a, view, picture if view else None, rec)
+    finally:
+        if rec:
+            rec.close()
+
+
+def play(stream, motive, robots, a, view, picture, rec):
     t_status, n_last, busy, told = time.perf_counter(), 0, [], False
     for fr, t in stream.frames():
         raw = [r.play(fr, t, (view, i) if view else None) for i, r in enumerate(robots)]
-        if view:  # (after both robots' messages are out)
-            for i, r in enumerate(robots):
-                r.tx.want_joints = view.connected
-                j = r.tx.replies() if view.connected else None
-                if j is not None:
-                    view.joints(i, j, t)
+        # (after both robots' messages are out)
+        want = bool(rec or (view and view.connected))
+        for i, r in enumerate(robots):
+            r.tx.want_joints = want
+            j = r.tx.replies() if want else None
+            if j is not None and view:
+                view.joints(i, j, t)
+        if rec:
+            rec.frame(t, fr.packet, stream.nn.natnet_version, stream.nn.rigid_body_names)
+        if view:
             view.frame(raw[0], picture.step(raw[0].t) if view.connected else None, t)
         now = time.perf_counter()
         busy.append(now - t)
@@ -444,6 +487,8 @@ def main(argv=None):
     ap.add_argument("--status-every", type=float, default=2.0)
     ap.add_argument("--view", nargs="?", const=f"127.0.0.1:{VIEW_PORT}", default=None, metavar="HOST:PORT", help="run: also send a copy to "
                     "scripts/deploy/mujoco_viewer.py (default %(const)s, this PC)")
+    ap.add_argument("--record", nargs="?", const=str(ROOT / "recordings"), default=None, metavar="FOLDER", help="run: save every run in one file in "
+                    "this folder (default: recordings/ next to scripts/), the robot's own log included (its player needs --log)")
     a = ap.parse_args(argv)
     robots = []
     try:

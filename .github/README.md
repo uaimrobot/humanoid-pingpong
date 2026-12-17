@@ -183,6 +183,24 @@ Later `calibrate`s (the table moved) keep this result; `calibrate --recalibrate-
 5. **Before any torque**, start both players with `--dry-run` and move one robot by hand. Only that robot's line and only that player's
    pose may change. If the other one changes, the addresses or the rigid body names are swapped.
 
+**Recording a run.** `run --record` (with or without `--view`) saves every run in one file, `recordings/run_<date>_<time>.ppr` on the Motive PC:
+every sticker Motive saw, what each robot was sent, its joint angles and planned hits and, after it has stopped, the robot's own log.
+
+- Start the player with `--log`. A file begins by itself when the player starts (with the 10 s before) and is finished when its log has come.
+- After a stop, press Ctrl+C once more on the robot: the motors are released, then the log goes over (it also stays on the robot, in
+  `RoboJuDo/logs/pingpong/`). Leave `run` going until it says `run_... is complete`.
+- While the robot plays, the only work for it is sending its joint angles, as for the window (0.07 ms of each 20 ms step on a desktop computer).
+- About 4 MB per minute. `recordings/` is not in git.
+
+```bash
+python scripts/deploy/session.py recordings/run_20261217_143012.ppr             # what is in it
+python scripts/deploy/session.py recordings/run_20261217_143012.ppr --play      # watch it in the 3D window; sends nothing to a robot
+python scripts/deploy/session.py recordings/run_20261217_143012.ppr --extract   # the robot's log as a file, for analyze_shots.py
+python scripts/deploy/session.py recordings/run_20261217_143012.ppr --add robot_1 shots_x.json   # a log that did not come by itself
+```
+
+While it plays, type in the terminal: Enter = pause / go on, `12.5` = go to that second, `x0.25` = a quarter of the speed, `q` = end.
+
 **On each robot**, the player only (no relay, no perception): `python scripts/run_pingpong.py -c g1_pingpong_real --checkpoint $CK --pose-body torso
 --torso-q-age-ms <from the torso calibration> --log`.
 

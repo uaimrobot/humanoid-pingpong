@@ -420,7 +420,7 @@ class PingPongRuntime:
             sock, addr = self._joints_to
             sw = self.swing
             plan = dict(p=sw.tp, n=sw.tn, tts=sw.time_to_strike, swing=self.lib.names[sw.clip]) if sw.mode == SWING else None
-            sock.sendto(encode_joints(self.lib.joint_names, q, gravity_b, plan), getattr(socket, "MSG_DONTWAIT", 0), addr)
+            sock.sendto(encode_joints(self.lib.joint_names, q, gravity_b, plan, now), getattr(socket, "MSG_DONTWAIT", 0), addr)
         except Exception:  # noqa: BLE001
             self._joints_to = None
 

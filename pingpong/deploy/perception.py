@@ -67,6 +67,7 @@ class PerceptionMsg:
     torso_pos: np.ndarray | None = None  # table frame: torso_link
     torso_R: np.ndarray | None = None  # table frame <- torso_link
     want_joints: bool = False  # the sender has a viewer open and would like the robot's joint angles back (encode_joints)
+    want_log: bool = False  # the sender is recording and would like the player's log when it ends (recording.offer_log)
     reply: tuple | None = None  # (socket, address) to send them to: the way the message came
 
 
@@ -244,10 +245,12 @@ class Perception:
 JOINTS_MAGIC = b"PPJ1"  # the robot's joint angles on their way back, for the viewer only
 
 
-def encode_joints(names, q, gravity_b, plan=None):
+def encode_joints(names, q, gravity_b, plan=None, t=None):
     """plan: the swing being played, {p: the paddle face's centre at the hit, n: its normal (this robot's table frame), tts: s until the hit
-    (negative after it), swing: its name}, or None while the robot waits for a ball."""
+    (negative after it), swing: its name}, or None while the robot waits for a ball. t: the robot's clock (the log's times are on it)."""
     d = dict(names=list(names), q=[round(float(v), 4) for v in q], gravity=[round(float(v), 4) for v in gravity_b])
+    if t is not None:
+        d["t"] = round(float(t), 4)
     if plan is not None:
         d["plan"] = dict(p=[round(float(v), 4) for v in plan["p"]], n=[round(float(v), 4) for v in plan["n"]], tts=round(float(plan["tts"]), 3),
                          swing=str(plan["swing"]))
@@ -255,7 +258,7 @@ def encode_joints(names, q, gravity_b, plan=None):
 
 
 def decode_joints(data):
-    """{names, q, gravity (, plan)} or None."""
+    """{names, q, gravity (, plan, t)} or None."""
     if data[:4] != JOINTS_MAGIC:
         return None
     try:
@@ -268,7 +271,7 @@ def decode_joints(data):
 def encode_msg(m, seq, age):
     flags = ((1 if m.pelvis_pos is not None else 0) | (2 if m.ball is not None else 0) | (4 if m.event == START else 0)
              | (8 if m.event == END else 0) | (16 if m.world_clock else 0) | (32 if m.torso_pos is not None else 0)
-             | (64 if m.want_joints else 0))
+             | (64 if m.want_joints else 0) | (128 if m.want_log else 0))
     code = END_REASONS.index(m.end_reason) if m.end_reason in END_REASONS else 0
     b = HEADER.pack(MAGIC, seq & 0xFFFFFFFF, m.src_seq & 0xFFFFFFFF, float(m.t), float(age), flags, code, m.shot_id & 0xFFFFFFFF)
     if m.pelvis_pos is not None:
@@ -285,7 +288,8 @@ def decode_msg(data, t_arrival):
         return None
     _, seq, src_seq, t_src, age, flags, code, shot_id = HEADER.unpack_from(data)
     off = HEADER.size
-    m = PerceptionMsg(t=0.0, shot_id=shot_id, src_seq=src_seq, seq=seq, world_clock=bool(flags & 16), want_joints=bool(flags & 64))
+    m = PerceptionMsg(t=0.0, shot_id=shot_id, src_seq=src_seq, seq=seq, world_clock=bool(flags & 16), want_joints=bool(flags & 64),
+                      want_log=bool(flags & 128))
     try:
         if flags & 1:
             v = struct.unpack_from("<3d4d", data, off)
@@ -311,17 +315,22 @@ class PerceptionSender:
 
     def __init__(self, host="127.0.0.1", port=7780, clock=time.perf_counter, source=""):
         self.addr, self.seq, self.clock = (host, port), 0, clock
-        self.want_joints = False  # ask the player for its joint angles (a viewer is open); replies() reads them
+        self.want_joints = False  # ask the player for its joint angles (a viewer is open, or a recording is made); replies() reads them
+        self.want_log = False  # ... and for its log when it ends
+        self.on_sent = self.on_reply = None  # (recording) called with every message's bytes as sent, every answer's as received
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         if source:
             self.sock.bind((source, 0))
 
     def send(self, m):
         self.seq += 1
-        m.want_joints = self.want_joints
+        m.want_joints, m.want_log = self.want_joints, self.want_log
         # simulation: the delay accumulated so far (the cameras' latency), on the world clock; robot: capture to now on this computer
         age = max(m.t_arrival - m.t, 0.0) if m.world_clock else self.clock() - m.t
-        self.sock.sendto(encode_msg(m, self.seq, age), self.addr)
+        b = encode_msg(m, self.seq, age)
+        self.sock.sendto(b, self.addr)
+        if self.on_sent is not None:
+            self.on_sent(b)
 
     def replies(self, at_most=20):
         """The player's latest joint angles since the last call (decode_joints) or None; never waits."""
@@ -330,9 +339,12 @@ class PerceptionSender:
             try:
                 if not select.select([self.sock], [], [], 0)[0]:
                     break
-                out = decode_joints(self.sock.recvfrom(4096)[0]) or out
+                b = self.sock.recvfrom(4096)[0]
             except OSError:  # Windows: "connection reset" stands for an earlier message that reached no player
                 continue
+            if self.on_reply is not None:
+                self.on_reply(b)
+            out = decode_joints(b) or out
         return out
 
     def close(self):

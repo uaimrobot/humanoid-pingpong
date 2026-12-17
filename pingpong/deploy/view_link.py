@@ -53,14 +53,26 @@ class ViewSender:
         self.base = D
         self.table = dict(origin=_r(D.origin), R=np.asarray(D.R, float).tolist(), length=D.length, width=D.width, height=D.table_height)
         self.homes = [_r([p[0], p[1], np.arctan2(R[1, 0], R[0, 0])]) for R, p in self.to_view]
-        self.last = [{} for _ in frames]  # robot -> body -> (position, rotation, time)
-        self.torso = [deque(maxlen=60) for _ in frames]  # robot -> its torso's latest (position, rotation, time)
-        self.last_joints = [deque(maxlen=6) for _ in frames]  # robot -> its latest (decode_joints(), time they were read at)
-        self.samples, self.balls, self.markers, self.loose, self.notes = [], None, None, [], [""] * len(frames)
-        self.t_sent, self.n_sent, self.n_dropped, self.connected, self.stop = -np.inf, 0, 0, False, False
+        self.notes, self.n_sent, self.n_dropped, self.connected, self.stop = [""] * len(frames), 0, 0, False, False
+        self.reset()
         self.q = queue.Queue(maxsize=2)
         self.thread = threading.Thread(target=self._write, daemon=True)
         self.thread.start()
+
+    def reset(self):
+        """Nothing seen yet (a recording played from another moment: its times may go back)."""
+        n = len(self.names)
+        self.last = [{} for _ in range(n)]  # robot -> body -> (position, rotation, time)
+        self.torso = [deque(maxlen=60) for _ in range(n)]  # robot -> its torso's latest (position, rotation, time)
+        self.last_joints = [deque(maxlen=6) for _ in range(n)]  # robot -> its latest (decode_joints(), time they were read at)
+        self.samples, self.balls, self.markers, self.loose, self.t_sent, self.snap = [], None, None, [], -np.inf, None
+
+    def again(self):
+        """The latest picture once more, without its raw samples (a recording is paused: the viewer takes silence for a lost connection)."""
+        if self.connected and self.snap is not None and self.q.empty():
+            t, last, _, *rest = self.snap
+            rest[-2] = list(self.notes)
+            self.q.put_nowait((t, last, [], *rest))
 
     # ---- the frames' side: cheap, never waits --------------------------------------------------------------------------------
     def message(self, i, m):
@@ -106,7 +118,7 @@ class ViewSender:
             return
         self.t_sent = t
         robots = [self._robot(i, t) for i in range(len(self.names))]
-        snap = (t, [b for b, _ in robots], self.samples, self.balls, self.markers, self.loose, list(self.notes), [j for _, j in robots])
+        snap = self.snap = (t, [b for b, _ in robots], self.samples, self.balls, self.markers, self.loose, list(self.notes), [j for _, j in robots])
         try:
             self.q.put_nowait(snap)
             self.samples = []

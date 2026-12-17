@@ -174,6 +174,7 @@ class MocapReceiver:
         self.n_received = self.n_bad = self.n_gap = 0
         self._seq, self._run = None, True
         self.last_addr = None  # (host, port) the latest datagram came from
+        self.log_to = None  # (that address, when) of the latest message that asks for the player's log (recording.offer_log)
         if threaded:
             self.sock.settimeout(0.2)
             self.thread = threading.Thread(target=self._loop, daemon=True)
@@ -189,6 +190,8 @@ class MocapReceiver:
             return
         if addr is not None and getattr(f, "want_joints", False):  # the sender has a viewer open: where the player's joint angles go
             f.reply = (self.sock, addr)
+        if addr is not None and getattr(f, "want_log", False):
+            self.log_to = (addr, time.perf_counter())
         if self.clock_map is not None and not f.world_clock:
             t = self.clock_map(f.t_src, f.t)
             self.jitter.append(abs(f.t - t))
