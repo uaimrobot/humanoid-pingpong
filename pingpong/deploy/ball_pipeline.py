@@ -119,7 +119,7 @@ class BallPipeline:
     def __init__(self, planner, clock, dt=0.02, cam_hz=240.0, noise=0.001, gate_sigma=8.0, fit_window=0.10, latency=0.0,
                  replan_dt=0.04, late_commit=True, commit_every=2, commit_until=0.6, compute_scale=1.0, oracle=False,
                  timer=time.perf_counter, threaded=False, time_fn=time.perf_counter, switch_interval=0.0002, lock_steps=0,
-                 replane_max=0.0, replane_grid=0.025, spin_prior=0.0):
+                 replane_max=0.0, replane_grid=0.025, spin_prior=0.0, far_restart=False):
         """oracle: the exact launch state is planned once at the launch (the batch evaluation's oracle test; simulation only).
         lock_steps: the clip lock of look-ahead policies (max(ref_lookahead_steps)): a full re-plan may switch the swing only while
         at least this many steps of ready hold remain, i.e. while the reference look-ahead still shows the ready pose; after that
@@ -127,7 +127,11 @@ class BallPipeline:
         replane_max > 0 (2026-12-06, off by default): when the committed swing's plane is no longer crossed validly (a short ball that
         bounces twice before it: the first plan was made from a no-spin early estimate), a fixed re-plan may move the plane AND the
         station forward / back in replane_grid steps, at most replane_max from the station the swing was committed with, as
-        training's re-steps move the station (restep_max 0.15 m, while >= restep_min_steps remain; the clock refuses it later)."""
+        training's re-steps move the station (restep_max 0.15 m, while >= restep_min_steps remain; the clock refuses it later).
+        far_restart (2026-12-22, off by default): a ball that bounces on the far half first (a serve-like throw) is started afresh
+        from that bounce (OnlineEstimator far_restart), so its bounce on our half counts as the one; the record gets "far_bounce"
+        (s after the origin) when it happened."""
+        self.far_restart = bool(far_restart)
         self.lock_steps = int(lock_steps)
         self.replane_max, self.replane_grid = float(replane_max), float(replane_grid)
         self.spin_prior = float(spin_prior)  # rad/s of topspin as the estimator's prior mean (OnlineEstimator spin_prior; 0 = off)
@@ -161,7 +165,7 @@ class BallPipeline:
         p0, v0, w0 = oracle_state if oracle_state is not None else (None, None, None)
         self.shot = dict(t_launch=t_origin, p0=p0, v0=v0, w0=w0, aim_u=aim_u, frames=[], fed=0,
                          est=None if self.oracle else OnlineEstimator(self.fp.C, self.cam_hz, self.noise, gate_sigma=self.gate_sigma,
-                                                                      spin_prior=self.spin_prior),
+                                                                      spin_prior=self.spin_prior, far_restart=self.far_restart),
                          next_T=t_origin + (0.0 if self.oracle else self.fit_window + self.latency), busy=-np.inf, results=[],
                          committed=None, n_jobs=0, computes=[], first_usable=None, jobs_on=True, running=False, job_T=t_origin)
         self.record = record if record is not None else {}
@@ -188,6 +192,8 @@ class BallPipeline:
         r.update(first_plan_s=sh["first_usable"], compute_ms=[c * 1000 for c in sh["computes"]])
         if sh["est"] is not None:
             r.update(frames=len(sh["frames"]), gated=sh["est"].n_gated)
+            if sh["est"].far_bounces:
+                r.update(far_bounce=round(sh["est"].far_bounces[0], 4))
         return r
 
     def end_shot(self):

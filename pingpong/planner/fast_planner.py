@@ -1185,12 +1185,15 @@ class FastPlanner:
 
     def plan_one(self, traj, spin, t0, dx, roles=(0, 1), types=None, t_ready=None, aim_u=None, cache=None):
         """HitterPlanner.plan for one ball whose predicted flight is (traj, spin), the hitting planes moved by dx."""
-        hits = [crossing(traj, spin, self.pos[s, 0] + dx) for s in range(self.S)]
+        cache = {} if cache is None else cache
+        hk = ("hits", round(float(dx), 9))  # 2026-12-22: a step's crossings once per flight (the search asks again per pass)
+        hits = cache.get(hk)
+        if hits is None:
+            hits = cache[hk] = [crossing(traj, spin, self.pos[s, 0] + dx) for s in range(self.S)]
         tm = np.ones(self.S, bool) if types is None else np.isin(self.seg_type, list(types))
         tm &= ~self.excl
         groups = [m for r_, m in ((0, ~self.fb & tm), (1, self.fb & tm)) if r_ in roles and m.any()]
         wait = 0.0 if t_ready is None else t_ready - (0.0 if t0 is None else t0)
-        cache = {} if cache is None else cache
         out = self._choose(hits, groups[0], wait, aim_u, cache, dx)
         for fb in groups[1:]:
             if not out["valid"]:
@@ -1207,6 +1210,12 @@ class FastPlanner:
         traj, spin = predict_traj(np.asarray(p, float), np.asarray(v, float), np.asarray(w, float), int(prior_bounces),
                                   self.cfg.horizon, self.C, self.caps)
         cache = {}
+        if not self.any_valid_crossing(traj):
+            # 2026-12-22: no hitting plane the search can use is crossed validly (the ball goes into the net, bounces on the far half,
+            # twice on ours...): no plan of it can be valid, and the full search returns its first candidate after trying all of
+            # them (on the robot 110-190 ms instead of 5-60, so a refused ball got 3-4 jobs before commit_until). The same plan, now
+            plan, dx0, _ = self._search(self.conds, traj, spin, t0, k_av, dt, aim_u, t_ready, cache, first_only=True)
+            return self._finish_plan(plan, dx0)
         plan, dx0, _ = self._search(self.conds, traj, spin, t0, k_av, dt, aim_u, t_ready, cache)
         if self.conds_inside is not None and self.inside_step(plan) > self.inside_step_pref + 1e-9:
             plan2, dx2, ok2 = self._search(self.conds_inside, traj, spin, t0, k_av, dt, aim_u, t_ready, cache)
@@ -1224,6 +1233,20 @@ class FastPlanner:
             if hi is not None:
                 gain = float(hi[0]["p_ball"][2] - plan["p_ball"][2])
                 plan, dx0 = dict(hi[0], strike_gain=gain), hi[1]
+        return self._finish_plan(plan, dx0)
+
+    def any_valid_crossing(self, traj):
+        """Whether the predicted flight crosses any swing's hitting plane, at any step of the search's grid, validly (as crossing()
+        decides: the FIRST crossing of the plane, at a valid step). False: plan_at can find no valid plan."""
+        dxs = np.array([dx for dx in self.dx_grid if abs(dx) <= self.fw[0] + 1e-9], float)
+        X = np.unique((self.pos[:, 0][:, None] + dxs[None, :]).ravel())
+        cut = (traj[None, :, 1] > X[:, None]) & (traj[None, :, 4] <= X[:, None])  # (planes, steps): the step crosses the plane
+        has = cut.any(1)
+        first = cut.argmax(1)
+        return bool((has & (traj[first, 13] > 0.5)).any())
+
+    def _finish_plan(self, plan, dx0):
+        """plan_at's last part: the contact correction and the step (forward, left)."""
         plan = self.contact_shifted(plan)
         step = np.array([dx0, 0.0])
         off = (plan["p_face"] - self.pos[plan["swing"]])[1]
@@ -1254,9 +1277,10 @@ class FastPlanner:
         dc = np.linalg.norm(np.maximum(np.maximum(lo - np.asarray(p_face, float), np.asarray(p_face, float) - hi), 0.0))
         return float(min(d, dc))
 
-    def _search(self, conds, traj, spin, t0, k_av, dt, aim_u, t_ready, cache, clear_min=0.0):
+    def _search(self, conds, traj, spin, t0, k_av, dt, aim_u, t_ready, cache, clear_min=0.0, first_only=False):
         """The footwork search over conds (margin, allow_late, inside-step cap, forward-step cap): (plan, forward step, found).
-        clear_min > 0: a plan also needs its blade at least this far from the table top (blade_clearance)."""
+        clear_min > 0: a plan also needs its blade at least this far from the table top (blade_clearance). first_only (2026-12-22):
+        stop at the first candidate (what the search returns when no candidate passes; plan_at uses it when none can)."""
         plan, chosen, dx0 = None, False, 0.0
         for margin, allow_late, step_cap, fwd_cap in conds:
             rnd = (self.late_first if allow_late and self.avoid_late else []) + self.passes
@@ -1278,6 +1302,8 @@ class FastPlanner:
                     plan = dict(pdx)
                     dx0 = dx
                 chosen = chosen or ok
+                if first_only:
+                    return plan, dx0, chosen
         return plan, dx0, chosen
 
     def _plan_ok(self, pk, dx, margin, allow_late, step_cap, clear_min, k_av, dt):

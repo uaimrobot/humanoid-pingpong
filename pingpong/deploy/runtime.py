@@ -84,6 +84,14 @@ class RuntimeConfig:
     # [+0.73, +2.31], camera +0.88 [+0.40, +1.35]; stale-plan balls 4-6 % -> 1-2 %; launcher suite unchanged (docs/self_rally_test_analysis.md)
     replane_max: float = 0.10
     spin_prior: float = 0.0  # rad/s of topspin as the estimator's prior mean (0 = zero-mean prior). Tested 2026-12-06 and REJECTED: worse first plans
+    # a ball that bounces on the FAR half first (thrown like a serve) is started afresh from that bounce, so its bounce on our half counts as
+    # the one (OnlineEstimator far_restart). Off: such a ball is not planned (2026-12-22 robot runs: planned 4 of 12; balls bouncing on our
+    # half only 58 of 60), because the far bounce counts as ours and the real one makes two. OFF for the robot (2026-12-22): MuJoCo
+    # (sim_runtime, model_31000, 120 Hz / 7 mm, planner time x5, 256 serve-like balls seeded from the real ones): on = returned 1.2 -> 65.2 %,
+    # but the robot touched the TABLE on 59 % of them (training-like balls: 8 %, unchanged by this setting): after two bounces these balls
+    # cross the hitting area 7-13 cm lower (p50 16-18 cm above the table top at x 0.45-0.6 m vs 24-25 cm), so the paddle goes down to the
+    # table. Feed balls that bounce once, on the robot's half
+    far_bounce_restart: bool = False
     freeze_steps: int = 3
     net_margin: float = 0.06
     lat_comfort: float = 0.15
@@ -244,7 +252,8 @@ class PingPongRuntime:
                                         fit_window=c.fit_window, latency=c.latency, replan_dt=c.replan_dt, late_commit=c.late_commit,
                                         commit_every=c.commit_every, commit_until=c.commit_until, compute_scale=c.compute_scale,
                                         timer=time.perf_counter, threaded=c.threaded, time_fn=clock,
-                                        lock_steps=max(self.lookahead, default=0), replane_max=c.replane_max, spin_prior=c.spin_prior)
+                                        lock_steps=max(self.lookahead, default=0), replane_max=c.replane_max, spin_prior=c.spin_prior,
+                                        far_restart=c.far_bounce_restart)
         self.perception = None
         if frame is not None:
             self.set_frame(frame)

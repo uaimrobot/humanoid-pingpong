@@ -18,10 +18,17 @@ most gate_max_drop, and only while > gate_min_obs remain). When the latest >= 3 
 the fit and no bounce is known yet, the ball has bounced in between (the case where the pre-bounce fits'
 table contact fell outside the table): the bounce is set there. Without missing frames, outliers and such a missed bounce,
 all of this gives exactly the fits above.
+
+A bounce on the FAR half (far_restart, 2026-12-22, off by default): a ball thrown to bounce on the thrower's half first (as a
+serve) touches the table twice. Only one bounce is tracked, and the far one would be counted as ours: the real bounce on our half
+then makes two and the planner finds no valid crossing anywhere (2026-12-22 robot runs: such balls planned 4 of 12, balls bouncing
+on our half only 58 of 60). With far_restart, a bounce found beyond the net starts the ball afresh: the observations up to it are
+dropped and the flight after it is fitted as a new incoming ball, whose bounce on our half is then the one found and counted.
 """
 
 from __future__ import annotations
 
+import bisect
 import math
 
 import numpy as np
@@ -97,12 +104,17 @@ class OnlineEstimator:
 
     def __init__(self, C, cam_hz, noise, fit_max=0.2, min_post=4, spin_sigma=40.0, spin_sigma_par=15.0, spin_deadband=15.0,
                  spin_significance=2.5, bounce_backoff=0.03, sim_dt=0.002, known_bounce=None, gate_sigma=8.0, gate_min=0.03,
-                 gate_min_obs=6, gate_max_drop=5, spin_prior=0.0):
+                 gate_min_obs=6, gate_max_drop=5, spin_prior=0.0, far_restart=False):
         """spin_prior [rad/s] (2026-12-06, 0 = off = the zero-mean prior): the pre-bounce spin prior's mean is this much TOPSPIN
         (axis z x the horizontal flight direction) instead of none; the deadband / significance tests then measure the spin's
         departure from it and fall back to it, not to 0. Robot returns carry ~ +45 rad/s of topspin; with the zero-mean prior an
-        early fit (0.1 s of flight) drops it and plans a short ball too deep."""
+        early fit (0.1 s of flight) drops it and plans a short ball too deep.
+        far_restart (2026-12-22, off = as before): a bounce found on the far half (the observation nearest it beyond the net, x > the
+        table centre C[6]) starts the ball afresh once min_post observations after it are there (until then: the flight before it, 0
+        bounces); far_bounces lists the times it restarted at (see the module docstring)."""
         self.spin_prior = float(spin_prior)
+        self.far_restart = bool(far_restart)
+        self.far_bounces = []  # far_restart: the far-half bounce times the ball was started afresh at
         self.C, self.cam_hz, self.dt, self.noise = np.asarray(C, float), cam_hz, 1.0 / cam_hz, noise
         self.kd, self.km, self.g = self.C[0], self.C[1], self.C[2]
         self.fit_max, self.min_post = fit_max, min_post
@@ -119,8 +131,14 @@ class OnlineEstimator:
         self._last_pre = None  # (fit at t_ref, its predicted table contact time)
 
     def add(self, t, pos):
-        self.t.append(float(t))
-        self.obs.append(np.asarray(pos, float))
+        t = float(t)
+        if not self.t or t >= self.t[-1]:
+            self.t.append(t)
+            self.obs.append(np.asarray(pos, float))
+        else:  # 2026-12-22: a frame that arrived after a later one (Motive sends a few out of order): put in its place, as the fits need
+            i = bisect.bisect_right(self.t, t)  # (out of order, a fit's last observation could lie before an earlier one's grid step)
+            self.t.insert(i, t)
+            self.obs.insert(i, np.asarray(pos, float))
 
     # ---- fits
     def _fit_spin_pre(self, seg1, iters=5):
@@ -261,6 +279,19 @@ class OnlineEstimator:
             self._bounce = dict(p=p_b, v=v_b, w=w_b, t=t_ref + tau, got=bool(np.isfinite(tau)))
         return self._bounce
 
+    # ---- a bounce on the far half (far_restart)
+    def _on_far_half(self, tb):
+        """The bounce at tb was beyond the net: the observation nearest it in time is on the far half."""
+        i = int(np.argmin(np.abs(np.asarray(self.t) - tb)))
+        return bool(self.obs[i][0] > self.C[6])
+
+    def _restart(self, tb):
+        """The ball afresh from the far bounce at tb: only the observations after it, no bounce known."""
+        keep = [i for i in range(len(self.t)) if self.t[i] > tb + 1e-9]
+        self.t, self.obs = [self.t[i] for i in keep], [self.obs[i] for i in keep]
+        self.far_bounces.append(float(tb))
+        self.tb, self._bounce, self._last_pre, self._tail_break = np.inf, None, None, None
+
     # ---- the estimate
     def _contact_after(self, p, v, w, t_ref):
         return t_ref + table_contact_time(p, v, w, self.h, 1.0, self.C)
@@ -272,6 +303,12 @@ class OnlineEstimator:
             p, v, w, t_ref = self._fit_spin_pre(tb)
             tb2 = self._contact_after(p, v, w, t_ref)
             self.tb = tb2 if np.isfinite(tb2) and abs(tb2 - tb) < 0.02 else tb
+        if self.far_restart and self.known_bounce is None and np.isfinite(self.tb) and self._on_far_half(self.tb):
+            if sum(1 for t in self.t if self.tb + 1e-9 < t <= t_av + 1e-9) < self.min_post:
+                p, v, w, t_ref = self._fit_spin_pre(min(self.tb, t_av))  # too few after it yet: the flight before it
+                return p, v, w, t_ref, 0
+            self._restart(self.tb)
+            return self.estimate(t_av)
         n_av = sum(1 for t in self.t if t <= t_av + 1e-9)
         post = np.isfinite(self.tb) and t_av >= self.tb + self.min_post / self.cam_hz
         if not post:
