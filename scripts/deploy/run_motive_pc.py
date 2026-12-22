@@ -58,7 +58,7 @@ from pingpong.deploy.ball_markers import DETECTOR, KINDS, BallMarkers  # noqa: E
 from pingpong.deploy.ball_picture import BallPicture  # noqa: E402
 from pingpong.deploy.mocap import MocapFrame  # noqa: E402
 from pingpong.deploy.perception import JOINTS_MAGIC, Perception, PerceptionSender  # noqa: E402
-from pingpong.deploy.recording import OFFER_MAGIC, LogFetcher, Recorder, code_version  # noqa: E402
+from pingpong.deploy.recording import OFFER_MAGIC, LogFetcher, Recorder, TerminalLines, code_version  # noqa: E402
 from pingpong.deploy.shot_detector import ShotDetector  # noqa: E402
 from pingpong.deploy.table_frame import TableFrame  # noqa: E402
 from pingpong.deploy.view_link import PORT as VIEW_PORT  # noqa: E402
@@ -264,12 +264,14 @@ def compare_frames(robots):
 class Keys:
     """`h 1` / `h! 2` / `h robot_1` typed in this terminal -> that robot's LiveHeading."""
 
-    def __init__(self, robots):
-        self.robots = robots
+    def __init__(self, robots, typed=None):
+        self.robots, self.typed = robots, typed  # typed: also handed every line typed (the recording's terminal lines)
         threading.Thread(target=self._read, daemon=True).start()
 
     def _read(self):
         for line in sys.stdin:
+            if self.typed is not None and line.strip():
+                self.typed(line)
             self.route(line)
 
     def route(self, line):
@@ -387,15 +389,15 @@ def calibrate(stream, motive, top, robots, a):
     return 1 if failed else 0
 
 
-def recorder(robots, a):
-    """--record: the Recorder, with every robot's link tied to it."""
+def recorder(robots, a, terminal=None):
+    """--record: the Recorder, with every robot's link tied to it; terminal: this program's TerminalLines (they go into the files)."""
     version = code_version(ROOT)
 
     def meta():  # (read when a file begins: the calibration may have been corrected meanwhile)
         return dict(setup=Path(a.config).read_text(encoding="utf-8"), calibration={r.name: json.loads(Path(r.r["calibration"]).read_text()) for r in robots},
                     numbers=[r.number for r in robots], args=sys.argv[1:], version=version)
 
-    rec = Recorder(a.record, [r.name for r in robots], meta, say=lambda s: print(s, flush=True))
+    rec = Recorder(a.record, [r.name for r in robots], meta, say=lambda s: print(s, flush=True), terminal=terminal)
     for i, r in enumerate(robots):
         fetch = LogFetcher(rec, i, r.r["address"][0], r.r["source"])
 
@@ -410,7 +412,7 @@ def recorder(robots, a):
     return rec
 
 
-def run(stream, motive, robots, a):
+def run(stream, motive, robots, a, terminal=None):
     for r in robots:
         r.start()
     same = compare_frames(robots)
@@ -420,7 +422,7 @@ def run(stream, motive, robots, a):
         print(same[1], flush=True)
     if len(robots) < 2:
         print(f"{robots[0].name} only (--robot)", flush=True)
-    Keys(robots)
+    Keys(robots, terminal.typed if terminal is not None else None)
     if any(r.r["pelvis"] for r in robots):
         print("type " + " / ".join(f"`h {r.number}`" for r in robots if r.r["pelvis"]) + " + Enter to re-measure a robot's pelvis heading (at "
               "home, facing the table squarely, before the first ball)", flush=True)
@@ -430,7 +432,7 @@ def run(stream, motive, robots, a):
         view = ViewSender(host or "127.0.0.1", int(port), [r.perc.frame for r in robots], [r.name for r in robots])
         picture = BallPicture([r.perc for r in robots])
         print(f"a copy for the viewer goes to {a.view} whenever scripts/deploy/mujoco_viewer.py is running", flush=True)
-    rec = recorder(robots, a) if a.record else None
+    rec = recorder(robots, a, terminal) if a.record else None
     try:
         play(stream, motive, robots, a, view, picture if view else None, rec)
     finally:
@@ -488,8 +490,9 @@ def main(argv=None):
     ap.add_argument("--view", nargs="?", const=f"127.0.0.1:{VIEW_PORT}", default=None, metavar="HOST:PORT", help="run: also send a copy to "
                     "scripts/deploy/mujoco_viewer.py (default %(const)s, this PC)")
     ap.add_argument("--record", nargs="?", const=str(ROOT / "recordings"), default=None, metavar="FOLDER", help="run: save every run in one file in "
-                    "this folder (default: recordings/ next to scripts/), the robot's own log included (its player needs --log)")
+                    "this folder (default: recordings/ next to scripts/), the robot's own log included (its player needs --log), and this terminal's lines")
     a = ap.parse_args(argv)
+    terminal = TerminalLines().install() if a.mode == "run" and a.record else None  # first: the start's lines go into the recording too
     robots = []
     try:
         motive, top, conf = load_config(a.config)
@@ -504,7 +507,7 @@ def main(argv=None):
                 return check(stream, motive, robots, a.seconds)
             if a.mode == "calibrate":
                 return calibrate(stream, motive, top, robots, a)
-            run(stream, motive, robots, a)
+            run(stream, motive, robots, a, terminal)
     except KeyboardInterrupt:
         return 0
     except (SetupError, FileNotFoundError, yaml.YAMLError) as e:
@@ -513,6 +516,8 @@ def main(argv=None):
         for r in robots:
             if r.tx is not None:
                 r.tx.close()
+        if terminal is not None:
+            terminal.uninstall()
     return 0
 
 

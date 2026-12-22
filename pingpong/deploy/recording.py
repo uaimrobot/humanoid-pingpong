@@ -16,16 +16,21 @@ MAGIC, then records of kind (1 byte), time (s, the Motive PC's perf_counter), le
     F  Motive's frame packet as it came (natnet_client.parse_frame reads it)
     S  robot index (1 byte) + the message as sent to its player (perception.decode_msg)
     J  robot index + the player's answer (perception.decode_joints): joint angles, gravity, the planned hit, the robot's clock
-    L  robot index + the length of the log's name (1 byte) + name + the log file's bytes"""
+    L  robot index + the length of the log's name (1 byte) + name + the log file's bytes
+    T  a line this program wrote to its terminal (UTF-8), or one typed in it ("> h 1"), at the time it was written (2026-12-22). A file
+       begins with the program's first HEAD_TEXT lines (its start: calibration, warnings) and those since the file before; then they come
+       as they are written. Readers that do not know T skip it."""
 
 from __future__ import annotations
 
 import gzip
 import json
 import os
+import re
 import socket
 import struct
 import subprocess
+import sys
 import threading
 import time
 import zlib
@@ -38,6 +43,7 @@ OFFER_MAGIC = b"PPL1"  # the robot: "my log is ready", on the way its joint angl
 PRE, QUIET = 10.0, 5.0  # s kept from before a player's first answer (its ramp to the ready pose); s without an answer = it has stopped
 EVERY = 0.5  # s between writes
 MAX_WAITING = 100000  # records waiting for a disk that does not keep up (minutes); more are dropped and counted
+HEAD_TEXT, TEXT_SINCE = 300, 3000  # terminal lines: the program's first ones, put into every file; the most kept between two files
 
 
 def code_version(folder):
@@ -84,13 +90,93 @@ def append_log(path, robot, name, data):
         f.write(gzip.compress(pack(b"L", 0.0, pack_log(robot, name, data)), 6))
 
 
+class TerminalLines:
+    """What this program writes to its terminal (stdout and stderr), line by line, for the T records. The terminal gets every write first,
+    unchanged; the copy is an append to memory under a lock: no I/O, never raises. take() hands over the lines since its last call (the
+    Recorder, between two frames); typed() adds a line typed in the terminal (it shows there, but nothing printed it).
+
+        lines = TerminalLines().install()      # first thing in the program
+        Recorder(..., terminal=lines)"""
+
+    KEEP, WIDTH = 20000, 4000  # lines waiting for take() at most (the oldest go, counted); characters per line
+
+    def __init__(self):
+        self.lock = threading.RLock()  # (re-entrant: a print in a signal handler on the thread that holds it)
+        self.new, self.partial, self.n_lost, self.streams = deque(), {}, 0, {}
+        self.ansi = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
+    def install(self):
+        for name in ("stdout", "stderr"):
+            s = getattr(sys, name)
+            if s is not None and not isinstance(s, _TeeStream):
+                self.streams[name] = s
+                setattr(sys, name, _TeeStream(s, self, name))
+        return self
+
+    def uninstall(self):
+        for name, s in self.streams.items():
+            setattr(sys, name, s)
+        self.streams = {}
+
+    def add(self, name, s):
+        try:
+            t = time.perf_counter()
+            with self.lock:
+                *lines, rest = (self.partial.get(name, "") + (s if isinstance(s, str) else bytes(s).decode(errors="replace"))).split("\n")
+                self.partial[name] = rest[-self.WIDTH:]
+                for ln in lines:
+                    self._keep(t, self.ansi.sub("", ln.rstrip("\r").rsplit("\r", 1)[-1]).rstrip())  # \r: what the terminal shows
+        except Exception:  # noqa: BLE001
+            pass
+
+    def typed(self, line):
+        try:
+            with self.lock:
+                self._keep(time.perf_counter(), "> " + str(line).strip())
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _keep(self, t, line):
+        if len(self.new) >= self.KEEP:
+            self.new.popleft()
+            self.n_lost += 1
+        self.new.append((t, line[:self.WIDTH]))
+
+    def take(self):
+        with self.lock:
+            out = list(self.new)
+            self.new.clear()
+        return out
+
+
+class _TeeStream:
+    """A terminal stream that also hands what is written to a TerminalLines; everything else is the stream's own."""
+
+    def __init__(self, stream, lines, name):
+        self._stream, self._lines, self._name = stream, lines, name
+
+    def write(self, s):
+        n = self._stream.write(s)
+        self._lines.add(self._name, s)
+        return n
+
+    def writelines(self, lines):
+        for s in lines:
+            self.write(s)
+
+    def __getattr__(self, k):
+        return getattr(self._stream, k)
+
+
 class Recorder:
-    """The Motive PC's side. names: the robots' names; meta(): what goes first into a file (called by the writer's thread).
+    """The Motive PC's side. names: the robots' names; meta(): what goes first into a file (called by the writer's thread); terminal: a
+    TerminalLines whose lines go in as T records.
 
     frame(), sent() and answer() are called between two frames of Motive: they append to a list and return."""
 
-    def __init__(self, folder, names, meta, say=print):
-        self.folder, self.names, self.meta, self.say = Path(folder), list(names), meta, say
+    def __init__(self, folder, names, meta, say=print, terminal=None):
+        self.folder, self.names, self.meta, self.say, self.terminal = Path(folder), list(names), meta, say, terminal
+        self.text_head, self.text_since, self.n_text = [], deque(maxlen=TEXT_SINCE), 0  # (number, T record): the first lines, those since the last file
         self.folder.mkdir(parents=True, exist_ok=True)
         self.before, self.q = deque(), deque()  # the last PRE s; what the writer has to do: bytes, or (what, ...)
         self.state = "idle"  # idle: no player; play: everything is written; hold: the players are quiet, a log is still to come
@@ -116,18 +202,39 @@ class Recorder:
     def sent(self, robot, data):
         self._put(b"S", time.perf_counter(), bytes([robot]) + data)
 
+    def _text(self):
+        """The terminal's new lines: into the open file, else kept for the next one."""
+        if self.terminal is None:
+            return
+        for t, line in self.terminal.take():
+            r, k = pack(b"T", t, line.encode("utf-8", "replace")), self.n_text
+            self.n_text += 1
+            if k < HEAD_TEXT:
+                self.text_head.append((k, r))
+            if self.state == "idle":
+                self.text_since.append((k, r))
+            elif len(self.q) < MAX_WAITING:
+                self.q.append(r)
+            else:
+                self.n_dropped += 1
+
     def answer(self, robot, data):
         t = time.perf_counter()
+        self._text()
         if self.state == "hold" or (self.state == "play" and self._all_in()):  # the next run
             self._finish()
         if self.state == "idle":
-            self.q.append(("open", [r for _, r in self.before], json.dumps(self.version_names).encode(), t))
+            since = {k for k, _ in self.text_since}
+            text = [r for k, r in self.text_head if k not in since] + [r for _, r in self.text_since]
+            self.text_since.clear()
+            self.q.append(("open", text + [r for _, r in self.before], json.dumps(self.version_names).encode(), t))
             self.state = "play"
         self.last[robot] = t
         self._put(b"J", t, bytes([robot]) + data)
 
     def frame(self, t, packet, version, names):
         """Motive's packet that came at time t; call it after the robots' messages are out."""
+        self._text()
         vn = (version, names)
         if vn != self.version_names:
             self.version_names = (tuple(version), dict(names))
@@ -164,6 +271,7 @@ class Recorder:
         return out[0] if out else None
 
     def close(self):
+        self._text()
         if self.state != "idle":
             self._finish()
         self._stop = True

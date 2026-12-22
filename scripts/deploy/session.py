@@ -5,12 +5,14 @@
     python scripts/deploy/session.py recordings/run_20261217_143012.ppr --extract                  # + the robot's log as its own file next to it,
                                                                                                    #   for scripts/deploy/analyze_shots.py
     python scripts/deploy/session.py recordings/run_20261217_143012.ppr --add robot_1 shots_x.json # put a log in that did not come by itself
+    python scripts/deploy/session.py recordings/run_20261217_143012.ppr --terminal                 # what the Motive PC's and the robots'
+                                                                                                   #   terminals said, on one time line
 
 --play opens its own window (mujoco_viewer.py) and shows the run through the same code as `run --view` did. It sends nothing to a robot and
 needs neither Motive nor a robot. In this terminal: Enter = pause / go on, a number = go to that second, x0.25 = a quarter of the speed, q = end.
 
-Session reads one in Python: frames() (Motive's, with every sticker), sent(i), answers(i), logs, and clock(i), which puts the robot's log on the
-Motive PC's clock. Needs Python 3.8+ and numpy."""
+Session reads one in Python: frames() (Motive's, with every sticker), sent(i), answers(i), logs, terminal (the Motive PC program's lines), and
+clock(i), which puts the robot's log on the Motive PC's clock. Needs Python 3.8+ and numpy."""
 
 import argparse
 import json
@@ -37,15 +39,18 @@ from pingpong.deploy.perception import START, decode_joints, decode_msg  # noqa:
 class Session:
     def __init__(self, path):
         self.path, self.meta, self.logs = Path(path), {}, []  # logs: [(robot index, name, bytes)]
-        self.R = []
+        self.R, self.terminal = [], []  # terminal: [(time, line)] the Motive PC program wrote (T records; none before 2026-12-22)
         for kind, t, data in recording.read(path):
             if kind == b"M":
                 self.meta = json.loads(data)
             elif kind == b"L":
                 n = data[1]
                 self.logs.append((data[0], data[2:2 + n].decode(), data[2 + n:]))
+            elif kind == b"T":
+                self.terminal.append((t, data.decode("utf-8", "replace")))
             else:
                 self.R.append((kind, t, data))
+        self.terminal.sort(key=lambda x: x[0])  # (the file's first ones were written before it began)
         self.robots = self.meta.get("robots", [])
 
     def records(self, first=0):
@@ -98,6 +103,24 @@ class Session:
         d = [begin[s["shot_id"]] - s["t_origin"] for s in log.get("shots", []) if s.get("shot_id") in begin and "t_origin" in s]
         return (float(np.median(d)), float(np.max(np.abs(np.array(d) - np.median(d)))), len(d)) if d else None
 
+    def robot_terminal(self, k):
+        """Log k's terminal lines on this PC's clock: ([(time, line)], how the clock was matched); ([], why) if it has none."""
+        i, _, data = self.logs[k]
+        try:
+            d = json.loads(data)
+            lines = d["terminal"]["lines"]
+        except (ValueError, KeyError, TypeError):
+            return [], "its log has no terminal lines (a player older than 2026-12-22, or not a .json log)"
+        c = self.clock(i, d)
+        if c is not None:
+            off, how = c[0], f"clock matched by {c[2]} shots"
+        else:  # its answers carry its clock too: they arrive ~1-5 ms after they were stamped
+            dt = [t - a["t"] for t, a in self.answers(i) if "t" in a]
+            if not dt:
+                return [(float(t), str(x)) for t, x in lines], "its own clock: NOT matched to this PC's (no shot, no answer with its time)"
+            off, how = float(np.median(dt)), "clock matched by its answers (within a few ms)"
+        return [(float(t) + off, str(x)) for t, x in lines], how
+
 
 def report(s):
     T = [t for k, t, _ in s.R if k == b"F"]
@@ -130,6 +153,25 @@ def report(s):
             print(" (not a shot log)")
     if not s.logs:
         print("  no log of the robot (the policy's name, the joint commands and why it stopped are in it): --add it")
+    print(f"  the Motive PC's terminal: {len(s.terminal)} lines" if s.terminal else "  the Motive PC's terminal: not in it (recorded before 2026-12-22)")
+
+
+def show_terminal(s):
+    """Every terminal line of the run on one time line: the Motive PC program's and each robot's player's (--log), s from the first frame."""
+    rows = [(t, "Motive PC", x) for t, x in s.terminal]
+    for k, (i, name, _) in enumerate(s.logs):
+        who = s.robots[i] if i < len(s.robots) else str(i)
+        lines, how = s.robot_terminal(k)
+        print(f"{who} ({name}): {len(lines)} terminal lines, {how}")
+        rows += [(t, who, x) for t, x in lines]
+    if not rows:
+        print("no terminal lines in this recording")
+        return
+    T = [t for k, t, _ in s.R if k == b"F"]
+    t0 = T[0] if T else min(t for t, _, _ in rows)
+    w = max(len(who) for _, who, _ in rows)
+    for t, who, x in sorted(rows, key=lambda r: r[0]):
+        print(f"{t - t0:+9.3f}  {who:<{w}}  {x}")
 
 
 class Playback:
@@ -279,6 +321,7 @@ def main(argv=None):
     ap.add_argument("--speed", type=float, default=1.0, help="--play: 0.25 = a quarter of the real speed")
     ap.add_argument("--start", type=float, default=0.0, metavar="S", help="--play: from this second on")
     ap.add_argument("--look", choices=["all", "1", "2"], default="all", help="--play: the first view, as in mujoco_viewer.py")
+    ap.add_argument("--terminal", action="store_true", help="print what the Motive PC's and the robots' terminals said, on one time line")
     a = ap.parse_args(argv)
     s = Session(a.file)
     if a.add:
@@ -291,6 +334,8 @@ def main(argv=None):
         recording.append_log(a.file, s.robots.index(name), log, data)
         s = Session(a.file)
     report(s)
+    if a.terminal:
+        show_terminal(s)
     if a.extract:
         for k, (i, name, data) in enumerate(s.logs):
             out = s.path.with_name(f"{s.path.stem}_{s.robots[i]}" + (f"_{k + 1}" if sum(x[0] == i for x in s.logs) > 1 else "") + Path(name).suffix)
