@@ -17,6 +17,13 @@ Rules (thresholds are the simulator's launch statistics: balls leave at x 3.35-3
     its first sample.
   * the tracked ball is the marker nearest the position extrapolated at the last velocity, within `gate` m + `gate_speed` x speed
     x dt; other markers (reflections, a hand, the table markers if left on) are ignored while a ball is tracked.
+    Two guesses of where it is, and a marker counts when it is inside either one's gate (nearest relative to the gate wins):
+      quick   the last sample + the velocity of the last 3 samples: follows the bounce and our hit at once;
+      steady  a line fit (gravity taken out) over the last `fit_window` s: one sample a few cm off barely moves it.
+    The quick guess alone lost balls the cameras still saw (the 2026-12-21/22 lab recordings: 16 of 60 balls before the robot, 6 of
+    13 in one 120 Hz run; with both guesses 6 and 1): 3 samples at 120 Hz are 17 ms, so one 2-sticker centre 2-4 cm off turns the
+    velocity around, the guess runs away from the ball and the gate never takes it again. The steady guess alone lags at the bounce
+    and the hit. fit_window=0: the quick one only.
   * after a shot ends no new one starts for `cooldown` s, and a ball leaving toward the opponent never starts one. 0.5 s since 2026-12-15
     (0.8 before): in the MuJoCo self-rallies the opponent hits 0.58 (1st percentile) / 0.90 (median) s after our strike, so with 0.8 s 4 of
     10 balls were told late (logs/two_robots/rally_intervals.py). Not shorter: the player drops a ball whose START comes while its own
@@ -38,7 +45,8 @@ import numpy as np
 class ShotDetector:
     def __init__(self, start_x=2.0, min_speed=1.5, confirm=4, gate=0.06, gate_speed=1.5, max_gap=0.10, cooldown=0.5, timeout=2.5,
                  turn_speed=1.0, max_paths=8, line_tol=0.006, median_frac=0.5, stall_speed=0.3, stall_n=8, floor_z=0.05, behind_x=-0.6, volume=((-0.6, 4.5), (-1.6, 1.6), (0.0, 2.6)),
-                 pending_miss=1, turn_window=0.05, turn_dist=0.03, stall_spread=0.02, weak_tol=0.03, min_strong=2):
+                 pending_miss=1, turn_window=0.05, turn_dist=0.03, stall_spread=0.02, weak_tol=0.03, min_strong=2, fit_window=0.06,
+                 gravity=9.81):
         self.start_x, self.min_speed, self.confirm = start_x, min_speed, confirm
         self.gate, self.gate_speed, self.max_gap = gate, gate_speed, max_gap
         self.cooldown, self.timeout, self.turn_speed, self.max_paths = cooldown, timeout, turn_speed, max_paths
@@ -47,6 +55,7 @@ class ShotDetector:
         self.pending_miss = pending_miss  # frames in a row a candidate path may go without its marker before it is dropped
         self.turn_window, self.turn_dist, self.stall_spread = turn_window, turn_dist, stall_spread
         self.weak_tol, self.min_strong = weak_tol, min_strong
+        self.fit_window, self.gravity = fit_window, gravity  # the tracked ball's steady guess (s of samples; 0: off), m/s^2
         self.reset()
 
     def reset(self):
@@ -84,15 +93,8 @@ class ShotDetector:
     def _velocity(self, k=3):
         return self._vel(self.track, k)
 
-    def _nearest_to(self, tr, t, P, free=None, pred=None):
-        """Index of the marker (among free rows of P) nearest to the position `tr` (a list of (t, pos)) extrapolates to at t,
-        within the gate, else None. pred = (position, gate): an outside prediction (ball_tracker.py) in place of the extrapolation."""
-        if len(P) == 0:
-            return None
-        if pred is not None:
-            d = np.linalg.norm(P - np.asarray(pred[0], float), axis=1)
-            i = int(np.argmin(d))
-            return i if d[i] <= pred[1] else None
+    def _extrapolate(self, tr, t):
+        """Where the samples `tr` (a list of (t, pos)) put the marker at t, at the velocity of their last 3, and the gate around it."""
         v = self._vel(tr)
         t1, p1 = tr[-1]
         dt = t - t1
@@ -100,11 +102,51 @@ class ShotDetector:
         gate = self.gate + (self.gate_speed * np.linalg.norm(v) * dt if v is not None else 0.0)
         if v is None:  # no velocity yet (a path's first pair): the largest step a ball of the launch speeds can make
             gate = max(gate, 15.0 * dt + self.gate)
-        d = np.linalg.norm(P - pred, axis=1)
+        return pred, gate
+
+    def _nearest_to(self, tr, t, P, free=None, pred=None):
+        """Index of the marker (among free rows of P) nearest to the position `tr` (a list of (t, pos)) extrapolates to at t,
+        within the gate, else None. pred = (position, gate): an outside prediction (ball_tracker.py) in place of the extrapolation."""
+        if len(P) == 0:
+            return None
+        if pred is None:
+            pred = self._extrapolate(tr, t)
+        d = np.linalg.norm(P - np.asarray(pred[0], float), axis=1)
         if free is not None:
             d = np.where(free, d, np.inf)
         i = int(np.argmin(d))
-        return i if d[i] <= gate else None
+        return i if d[i] <= pred[1] else None
+
+    def _steady(self, t):
+        """The tracked ball's steady guess at t: a line fit, gravity taken out, over the samples of the last fit_window s, and its
+        gate; None with fewer than 4 of them, or for a frame not after the last sample (Motive sends some frames out of order)."""
+        t1 = self.track[-1][0]
+        dt = t - t1
+        rec = [(tt, p) for tt, p in self.track if tt >= t1 - self.fit_window - 1e-9]
+        if not self.fit_window or dt <= 1e-4 or len(rec) < 4:
+            return None
+        ts = np.array([q[0] for q in rec]) - t1
+        X = np.array([q[1] for q in rec], float)
+        X[:, 2] += 0.5 * self.gravity * ts ** 2
+        coef = np.linalg.lstsq(np.stack([np.ones_like(ts), ts], 1), X, rcond=None)[0]
+        v = coef[1]
+        pred = coef[0] + v * dt - np.array([0.0, 0.0, 0.5 * self.gravity * dt * dt])
+        return pred, self.gate + self.gate_speed * float(np.linalg.norm(v)) * dt
+
+    def _track_nearest(self, t, P, pred=None):
+        """The tracked ball's marker in P: the nearest, relative to the gate, to the quick or the steady guess and inside that gate;
+        None if none is. pred: an outside prediction (ball_tracker.py), used alone as before."""
+        if pred is not None or len(P) == 0:
+            return self._nearest_to(self.track, t, P, pred=pred)
+        steady = self._steady(t)
+        if steady is None:
+            return self._nearest_to(self.track, t, P)
+        r = None
+        for c, g in (self._extrapolate(self.track, t), steady):
+            q = np.linalg.norm(P - c, axis=1) / max(g, 1e-9)
+            r = q if r is None else np.minimum(r, q)
+        i = int(np.argmin(r))
+        return i if r[i] <= 1.0 else None
 
     # ---- the update -------------------------------------------------------------------------------------------------------
     def update(self, t, candidates, weak=None, pred=None):
@@ -119,7 +161,7 @@ class ShotDetector:
         if self.shot:
             if t - self.last_seen > self.max_gap:  # no marker near the ball for too long (also when whole frames are missing)
                 return [self._end("lost", t)]
-            i = self._nearest_to(self.track, t, P, pred=pred)
+            i = self._track_nearest(t, P, pred=pred)
             if i is not None:
                 p = P[i]
                 self.track.append((t, p))
