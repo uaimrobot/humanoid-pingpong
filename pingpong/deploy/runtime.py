@@ -140,6 +140,16 @@ class RuntimeConfig:
     aim_plan: str | None = None
     avoid_late: bool = False  # the planner prefers a footwork step / stroke type that starts on time over a late swing (opt-in)
     late_types: tuple = ()  # with avoid_late: for the balls late anyway, these stroke types first (the sim-tested: forehand, backhand)
+    # swings the planner never chooses (added 2026-12-24; () = off): names of swings (e.g. "block_fh") or of stroke types (e.g.
+    # "forehand": every tempo of it) of the checkpoint's swing library, on top of the run's own exclusions (its training.yaml
+    # planner_options). Only the choice changes: re-plans keep the swing already chosen. A name the library does not have, or one that
+    # leaves no swing to choose, is refused. Why: the 12-23 robot runs re-played in the MuJoCo twin with one steady plan: model_31000's
+    # block_fh returned 0 -> 20 % (its real plans ask the racket 0.58 m above the pelvis vs 0.22 m in sim, 42 cm wider, 1.7x faster).
+    # RoboJuDo MuJoCo 2026-12-24 (model_31000 + its aim corrections, lab-like sensing 120 Hz / 7 mm, planner time x1), the 12-23 real
+    # normal throws (138 balls fitted from their pre-bounce samples, 4 seeds x 160): returned none 75.3 %, block_fh 76.2, fh_drive_p35
+    # 77.2, both 81.6 (every seed 81-83 vs 73-79); robot-table contact 2.5 -> 4.4 % (the paddle); standard balls 91.1 -> 91.4 %.
+    # OFF for the robot until tried there
+    skip_swings: tuple = ()
     planner_paddle_e: float = None  # the paddle restitution the planner assumes; None: ball.yaml's
     compute_scale: float = 1.0
     threaded: bool = False  # run the estimator + planner jobs on a worker thread (the robot); False: in the caller's thread, their
@@ -186,6 +196,25 @@ STEP_FIELDS = ("t", "mode", "hold", "clip_t", "tts", "tp_x", "tp_y", "tp_z", "fa
 FACE_BODY = "right_paddle_face"
 
 
+def skip_swing_names(motion_file, names):
+    """The swing names RuntimeConfig.skip_swings stands for: each name is a swing of the library at motion_file, or a stroke type
+    (all its swings). An unknown name raises."""
+    lib = np.load(motion_file)
+    swings = [str(x) for x in lib["seg_names"]]
+    types = [str(x) for x in lib["type_names"]] if "type_names" in lib.files else list(swings)
+    seg_type = lib["seg_type"].astype(int) if "seg_type" in lib.files else np.arange(len(swings))
+    out = []
+    for nm in names:
+        nm = str(nm)
+        if nm in swings:
+            out.append(nm)
+        elif nm in types:
+            out += [sw for sw, k in zip(swings, seg_type) if types[k] == nm]
+        else:
+            raise ValueError(f"skip_swings: {nm!r} is neither a swing {swings} nor a stroke type {types} of {motion_file}")
+    return tuple(dict.fromkeys(out))
+
+
 class PingPongRuntime:
     def __init__(self, checkpoint, frame=None, cfg=None, clock=time.perf_counter, actor_path=None, seed=0):
         """checkpoint: a training checkpoint (<run>/model_N.pt; its run's params/training.yaml sets the planner and the swing
@@ -206,9 +235,14 @@ class PingPongRuntime:
                                      "use the corrections of that range (whole: data/aim_calib/aim_mlp_s5L_31000_wh.json + "
                                      "aim_late_s5L_31000_wh_250.json; inner: aim_mlp_s5L_31000.json + aim_late_s5L_31000_250.json)")
         self.lib = SwingLibrary(paths.resolve(cmd["motion_file"]))
+        self.skipped = skip_swing_names(paths.resolve(cmd["motion_file"]), c.skip_swings) if c.skip_swings else ()
         self.planner = bp.make_planner(cmd, opts, net_margin=c.net_margin, lat_comfort=c.lat_comfort, avoid_late=c.avoid_late,
                                        late_types=tuple(c.late_types), paddle_e=c.planner_paddle_e, inside_step_pref=c.inside_step_pref,
-                                       inside_step_fwd_max=c.inside_step_fwd_max, aim_correction=c.aim_correction, aim_late=c.aim_late)
+                                       inside_step_fwd_max=c.inside_step_fwd_max, aim_correction=c.aim_correction, aim_late=c.aim_late,
+                                       exclude_swings=self.skipped)
+        if self.skipped and bool(self.planner.excl.all()):
+            raise ValueError(f"skip_swings {list(c.skip_swings)} leaves the planner no swing to choose (the run itself excludes "
+                             f"{[n for n, x in zip(self.planner.names, self.planner.excl) if x and n not in self.skipped]})")
         if AIM_RANGES[c.aim_range] is not None:
             self.planner.cfg.land_frac_range, self.planner.cfg.land_y_range = AIM_RANGES[c.aim_range]
         self.aim_plan = None
