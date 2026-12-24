@@ -16,7 +16,8 @@ the shot's start to `record_after` s past its end, the swing clock and the paddl
 times are seconds after the shot's origin, positions in the table frame. scripts/deploy/analyze_shots.py reads them. Per step also the
 joint angles ("q"), the targets ("q_target") and (2026-12-10) the joint speeds and the IMU's angular velocity exactly as the policy is
 given them ("dq": policy joint order, rad/s; "ang_vel": pelvis frame, rad/s): the sensor noise the policy sees
-(logs/c3_precision/noise/). Record only: the policy's inputs and outputs are unchanged.
+(logs/c3_precision/noise/), and (2026-12-24) the motors' torque when the caller passes it ("tau": policy joint order, N m; the robot's
+tau_est, the simulation's applied torque). Record only: the policy's inputs and outputs are unchanged.
 
 Shadow swings (cfg.script_plans = a shot log): the policy alone - the log's plans are applied to the swing clock on a timer
 (script_plans.ScriptPipeline in place of the BallPipeline), the balls perception reports are ignored, the pelvis pose is used.
@@ -470,7 +471,7 @@ class PingPongRuntime:
         self.pipe.end_shot()
         self.shot_t0 = self.shot_id = None
 
-    def _record_step(self, now, q, pos, R, gravity_b, dq=None, ang_vel_b=None):
+    def _record_step(self, now, q, pos, R, gravity_b, dq=None, ang_vel_b=None, tau=None):
         """The shot recorder: one row of STEP_FIELDS into the shot being played (or the last one, up to record_after past its end).
         Never raises: the control loop must not stop for it (a failure turns the recorder off)."""
         if self.pipe.active and "steps" in self.pipe.record:
@@ -495,6 +496,8 @@ class PingPongRuntime:
                 rec.setdefault("dq", []).append([round(float(v), 4) for v in dq])
             if ang_vel_b is not None:
                 rec.setdefault("ang_vel", []).append([round(float(v), 4) for v in ang_vel_b])
+            if tau is not None:  # the motors' torque, N m, in q's order (2026-12-24: the robot's tau_est, the simulation's applied torque)
+                rec.setdefault("tau", []).append([round(float(v), 3) for v in tau])
             self._rec_now = rec
         except Exception as e:  # noqa: BLE001
             print(f"[runtime] shot recorder off: {e!r}", flush=True)
@@ -511,9 +514,10 @@ class PingPongRuntime:
     # ---- one policy step --------------------------------------------------------------------------------------------------
     # step() = observe() + act() + advance(); RoboJuDo's pipeline calls them apart (it advances the clock only in its main loop,
     # not while it ramps the joints to the ready pose or blends the policy in).
-    def observe(self, now, q, dq, ang_vel_b, gravity_b):
+    def observe(self, now, q, dq, ang_vel_b, gravity_b, tau=None):
         """Apply the plans that are usable at `now`, then build the observation. q, dq: joint angles / speeds in the policy's joint
         order; ang_vel_b: the pelvis angular velocity and gravity_b: the gravity direction, both in the pelvis frame (the IMU).
+        tau (optional): the motors' torque in q's order, only recorded (the shot log's "tau"), never observed.
         Returns (obs, info); obs is None while no pelvis pose has arrived."""
         events = []
         if self._joints_to is not None:
@@ -531,7 +535,7 @@ class PingPongRuntime:
             return None, info
         pos, R = self.pelvis_now(now)
         if self.face_fk is not None:
-            self._record_step(now, q, pos, R, gravity_b, dq=dq, ang_vel_b=ang_vel_b)
+            self._record_step(now, q, pos, R, gravity_b, dq=dq, ang_vel_b=ang_vel_b, tau=tau)
         sw = self.swing
         if self.cfg.racket_z_offset:  # the observation sees the target higher: the sagging arm then ends at the true one
             sw = SimpleNamespace(station=sw.station, tp=sw.tp + np.array([0.0, 0.0, self.cfg.racket_z_offset]), tv=sw.tv, tn=sw.tn,
