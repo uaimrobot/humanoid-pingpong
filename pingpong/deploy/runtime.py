@@ -150,6 +150,16 @@ class RuntimeConfig:
     # 77.2, both 81.6 (every seed 81-83 vs 73-79); robot-table contact 2.5 -> 4.4 % (the paddle); standard balls 91.1 -> 91.4 %.
     # OFF for the robot until tried there
     skip_swings: tuple = ()
+    # the incoming ball's bounce on our half fitted to the real balls (added 2026-12-27; False = off = BallSim's bounce, as before):
+    # the table's restitution 0.945 -> 0.92 and friction 0.25 -> 0.15, and no effect of the spin on the flight after that bounce, the
+    # spin itself kept for the paddle hit (fast_planner.FITTED_BOUNCE; the return's flight unchanged). Why: in the 12-23 robot runs
+    # (152 normal throws) the ball curved less after the bounce than predicted: plans made 450-600 / 600+ ms before the strike missed
+    # the ball by 101 / 121 mm at the strike, 85 / 103 with this (re-run of the robot's own plans; values fitted on one policy's runs,
+    # tested on the other's). MuJoCo twin of those runs with the live pipeline, normal throws returned: model_31000 52.4 -> 62.9 %
+    # (+20 / -9 balls), fix8 68.6 -> 74.5 %. But in RoboJuDo MuJoCo, whose ball DOES bounce as BallSim (model_31000, lab-like
+    # sensing): standard / mixed-spin / heavy-spin balls 93 / 81 / 70 -> 81 / 70 / 58 %. Setting the spin to 0 after the bounce
+    # instead was worse in both (the paddle hit planned for a ball without spin). OFF for the robot until tried there
+    fitted_bounce: bool = False
     planner_paddle_e: float = None  # the paddle restitution the planner assumes; None: ball.yaml's
     compute_scale: float = 1.0
     threaded: bool = False  # run the estimator + planner jobs on a worker thread (the robot); False: in the caller's thread, their
@@ -239,7 +249,7 @@ class PingPongRuntime:
         self.planner = bp.make_planner(cmd, opts, net_margin=c.net_margin, lat_comfort=c.lat_comfort, avoid_late=c.avoid_late,
                                        late_types=tuple(c.late_types), paddle_e=c.planner_paddle_e, inside_step_pref=c.inside_step_pref,
                                        inside_step_fwd_max=c.inside_step_fwd_max, aim_correction=c.aim_correction, aim_late=c.aim_late,
-                                       exclude_swings=self.skipped)
+                                       exclude_swings=self.skipped, fitted_bounce=c.fitted_bounce)
         if self.skipped and bool(self.planner.excl.all()):
             raise ValueError(f"skip_swings {list(c.skip_swings)} leaves the planner no swing to choose (the run itself excludes "
                              f"{[n for n, x in zip(self.planner.names, self.planner.excl) if x and n not in self.skipped]})")

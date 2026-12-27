@@ -55,7 +55,7 @@ def run_history(checkpoint):
 def make_planner(cmd, opts, net_margin=0.06, lat_comfort=0.15, last_types=None, avoid_late=False, late_types=(), paddle_e=None,
                  exclude_swings=(), min_strike_z=None, inside_step_pref=0.0, inside_step_fwd_max=None, fwd_step_pref=None,
                  table_clear_pref=None, table_clear_fwd_max=None, aim_correction=None, aim_grid=None, contact_correction=None,
-                 aim_late=None):
+                 aim_late=None, fitted_bounce=False):
     """The evaluation's planner for a run (live_mujoco.make_planner). avoid_late: a footwork step or another stroke type that starts on
     time before a late swing (eval_closed_loop.py --avoid_late); late_types: for the balls that are late anyway, these stroke types
     first (--late_types). paddle_e: the paddle's restitution the planner assumes (None: ball.yaml's). exclude_swings: single swings
@@ -71,7 +71,8 @@ def make_planner(cmd, opts, net_margin=0.06, lat_comfort=0.15, last_types=None, 
     (nd, nw), the random-aim goals at the centres of an nd x nw tile grid (FastPlanner aim_grid). contact_correction (None = off):
     a json path or dict from scripts/checks/contact_learn.py, the learned contact-point correction (FastPlanner contact_correction).
     aim_late (None = off): a json path or dict from scripts/checks/aim_late_learn.py, the aim correction re-decided at the re-plans
-    up to its cutoff before the strike (FastPlanner aim_late; the pipeline keeps the last re-decided goal)."""
+    up to its cutoff before the strike (FastPlanner aim_late; the pipeline keeps the last re-decided goal). fitted_bounce (False =
+    off): the incoming ball's bounce on our half as the 12-23 robot runs' real balls show it (FastPlanner fitted_bounce)."""
     if late_types and not avoid_late:
         raise ValueError("late_types needs avoid_late")
     last = list(last_types) if last_types is not None else list(opts.get("fallback_types", []))
@@ -95,7 +96,8 @@ def make_planner(cmd, opts, net_margin=0.06, lat_comfort=0.15, last_types=None, 
                        else aim_correction, aim_grid=aim_grid,
                        contact_correction=json.load(open(paths.resolve(contact_correction))) if isinstance(contact_correction, (str, Path))
                        else contact_correction,
-                       aim_late=json.load(open(paths.resolve(aim_late))) if isinstance(aim_late, (str, Path)) else aim_late)
+                       aim_late=json.load(open(paths.resolve(aim_late))) if isinstance(aim_late, (str, Path)) else aim_late,
+                       fitted_bounce=bool(fitted_bounce))
 
 
 def restep_steps(cmd, override=None):

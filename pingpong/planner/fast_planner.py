@@ -26,6 +26,12 @@ from pingpong.ball.ball_physics import BallParams, BallSim, PaddleParams
 from pingpong.planner.hitter_planner import PlannerCfg, SwingLibrary
 
 H = 0.002  # the planner's prediction step (PlannerCfg.dt)
+# FastPlanner(fitted_bounce=True) (RuntimeConfig.fitted_bounce, 2026-12-27): the incoming ball's bounce on our half as the real balls
+# of the 2026-12-23 robot runs show it, in place of BallSim's: the table's restitution and friction, and the factor on the spin's
+# effect on the flight AFTER that bounce (C[16]; 1 = BallSim's). The spin itself is kept: the paddle hit is still planned with it.
+# Fitted to the ball's position at the plans' strike times (4 runs, 152 normal throws; fitted on one policy's runs, tested on the
+# other's, both ways the same values); see RuntimeConfig.fitted_bounce for the tests
+FITTED_BOUNCE = {"restitution": 0.92, "friction": 0.15, "spin_effect_after_bounce": 0.0}
 
 
 # ----------------------------------------------------------------------------------------------------------- flight (numba)
@@ -322,23 +328,34 @@ def _seg_capsule(o, d, a, b, R):
 
 
 @njit(cache=True, nogil=True)
+def _km_post(C):
+    """The spin's effect on the flight after a bounce on our half: km x C[16] (a C without C[16]: km, as BallSim)."""
+    if C.shape[0] > 16:
+        return C[1] * C[16]
+    return C[1]
+
+
+@njit(cache=True, nogil=True)
 def predict_traj(p, v, w, prior_bounces, horizon, C, caps):
     """BallSim without a paddle or robot, 2 ms steps, as HitterPlanner.predict sees it. Returns per step (n_steps, 15):
     t_before, p_before (3), p_after (3), v_before (3), v_after (3), w_after... packed as [t, p0(3), p1(3), v0(3), v1(3), ok, -]
     and the spin after each step (n_steps, 3). `ok`: a crossing in this step is valid (exactly one bounce on our half so far,
     none in this very step, nothing else touched). Stops at anything but our table half (the rest cannot be valid).
-    C: kd, km, g, r, m, inertia, table centre x / y, height, length, width, e, mu, net half thickness + r, panel top."""
+    C: kd, km, g, r, m, inertia, table centre x / y, height, length, width, e, mu, net half thickness + r, panel top, net overhang
+    and (optional) the factor on km after a bounce on our half (_km_post)."""
     kd, km, g, r, m, inertia = C[0], C[1], C[2], C[3], C[4], C[5]
     cx, cy, th, tl, tw, te, tmu, dn, ptop, ovh = C[6], C[7], C[8], C[9], C[10], C[11], C[12], C[13], C[14], C[15]
     n = int(horizon / H)
     out = np.zeros((n, 15))
     spin = np.zeros((n, 3))
     near_b = prior_bounces
+    kmp = _km_post(C)  # the spin's effect after our bounce: from the start when the ball has bounced already
+    kmn = kmp if prior_bounces >= 1 else km
     t = 0.0
     up = np.array([0.0, 0.0, 1.0])
     k = 0
     for k in range(n):
-        p1, v1 = _rk2(p, v, w, H, kd, km, g)
+        p1, v1 = _rk2(p, v, w, H, kd, kmn, g)
         seg = p1 - p
         # candidates (BallSim.step): table top (from above, inside the rectangle), net panel, cord / posts, floor
         tau_t = np.inf
@@ -374,7 +391,7 @@ def predict_traj(p, v, w, prior_bounces, horizon, C, caps):
                 out[k, 0], out[k, 1:4], out[k, 4:7], out[k, 7:10], out[k, 10:13], out[k, 13] = t, p, ph, v, vb, 0.0
                 spin[k] = wb
                 return out[:k + 1], spin[:k + 1]
-            pn_, vn_ = _rk2(ph, vb, wb, (1.0 - tau) * H, kd, km, g)
+            pn_, vn_ = _rk2(ph, vb, wb, (1.0 - tau) * H, kd, kmp, g)
             wn_ = wb
         else:  # net or floor: the plan is invalid from here on
             out[k, 0], out[k, 1:4], out[k, 4:7], out[k, 7:10], out[k, 10:13], out[k, 13] = t, p, p1, v, v1, 0.0
@@ -382,6 +399,7 @@ def predict_traj(p, v, w, prior_bounces, horizon, C, caps):
             return out[:k + 1], spin[:k + 1]
         if ours:
             near_b += 1
+            kmn = kmp
         okk = 1.0 if (near_b == 1 and not ours) else 0.0
         out[k, 0], out[k, 1:4], out[k, 4:7], out[k, 7:10], out[k, 10:13], out[k, 13] = t, p, pn_, v, vn_, okk
         spin[k] = wn_
@@ -594,7 +612,12 @@ class FastPlanner:
     def __init__(self, cfg: PlannerCfg, reach=(0.25, -0.30, 0.10), fw=(0.3, 0.4), dx_grid=None, lat_comfort=0.15,
                  last_types=(), late_types=(), avoid_late=False, box_margin=0.0, nearest_type_only=False, fw_fast=None, fast_tempo=1.0,
                  min_strike_z=0.0, inside_step_pref=0.0, inside_step_fwd_max=None, fwd_step_pref=None, table_clear_pref=None,
-                 table_clear_fwd_max=None, aim_correction=None, aim_grid=None, contact_correction=None, aim_late=None):
+                 table_clear_fwd_max=None, aim_correction=None, aim_grid=None, contact_correction=None, aim_late=None,
+                 fitted_bounce=False):
+        # fitted_bounce (2026-12-27, off = False): the incoming ball's bounce on our half as FITTED_BOUNCE (the 12-23 robot runs' real
+        # balls): the table's restitution / friction (C[11], C[12]) and no effect of the spin on the flight after that bounce (C[16]),
+        # the spin itself kept for the paddle hit. The estimator (self.C) and every prediction of the incoming ball follow; the
+        # return's flight (self.kd / km / g) does not. Off: BallSim's bounce, as before (C[16] = 1: the same plans to the bit)
         # aim_late (2026-12-08, off = None): a dict (scripts/checks/aim_late_learn.py's json, "type": "mlp_late"): the aim
         # correction decided again at every re-plan (plan_fixed, plan_replane) made at least "cutoff" s before its strike, from that
         # re-plan's swing, predicted ball at the strike, goal, flight-time preference (aim_u[2]) AND the spin estimate carried to the
@@ -668,7 +691,11 @@ class FastPlanner:
         self.D, self.e = b.radius + pp.half_thickness, pp.restitution
         self.C = np.array([b.k_drag, b.k_magnus, b.gravity, b.radius, b.mass, BallSim.INERTIA_FACTOR * b.mass * b.radius ** 2,
                            T.center_x, T.center_y, T.height, T.length, T.width, T.restitution, T.friction,
-                           b.radius + T.net_half_thickness, T.height + T.net_height - 2 * T.cord_radius, T.net_overhang])
+                           b.radius + T.net_half_thickness, T.height + T.net_height - 2 * T.cord_radius, T.net_overhang, 1.0])
+        self.fitted_bounce = bool(fitted_bounce)
+        if self.fitted_bounce:
+            self.C[11], self.C[12] = FITTED_BOUNCE["restitution"], FITTED_BOUNCE["friction"]
+            self.C[16] = FITTED_BOUNCE["spin_effect_after_bounce"]
         y0, y1 = T.center_y - T.width / 2 - T.net_overhang, T.center_y + T.width / 2 + T.net_overhang
         top, h = T.height + T.net_height - T.cord_radius, T.height
         x = T.center_x

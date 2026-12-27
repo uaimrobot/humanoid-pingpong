@@ -34,7 +34,7 @@ import math
 import numpy as np
 from numba import njit
 
-from pingpong.planner.fast_planner import _impact, _rk2
+from pingpong.planner.fast_planner import _impact, _km_post, _rk2
 
 
 @njit(cache=True, nogil=True)
@@ -74,7 +74,7 @@ def through_bounce(p, v, w, h, horizon, C):
                 vb, wb = _impact(vh, w, up, te, tmu, m, r, inertia)
                 ph = p + tau * (p1 - p) + 1e-5 * up
                 if ph[0] < cx:
-                    pn, vn = _rk2(ph, vb, wb, (1.0 - tau) * h, kd, km, g)
+                    pn, vn = _rk2(ph, vb, wb, (1.0 - tau) * h, kd, _km_post(C), g)
                     return pn, vn, wb, (i + 1) * h
                 return p1, v1, np.zeros(3), np.inf
         p, v = p1, v1
@@ -117,6 +117,7 @@ class OnlineEstimator:
         self.far_bounces = []  # far_restart: the far-half bounce times the ball was started afresh at
         self.C, self.cam_hz, self.dt, self.noise = np.asarray(C, float), cam_hz, 1.0 / cam_hz, noise
         self.kd, self.km, self.g = self.C[0], self.C[1], self.C[2]
+        self.km_post = float(_km_post(self.C))  # the spin's effect after the bounce on our half (FastPlanner fitted_bounce)
         self.fit_max, self.min_post = fit_max, min_post
         self.spin_sigma, self.spin_sigma_par = spin_sigma, spin_sigma_par
         self.deadband, self.significance, self.backoff, self.h = spin_deadband, spin_significance, bounce_backoff, sim_dt
@@ -260,7 +261,7 @@ class OnlineEstimator:
         v = np.zeros(3)
         for _ in range(3):
             s = np.linalg.norm(v)
-            acc = np.array([0.0, 0.0, -self.g]) - self.kd * s * v + self.km * np.cross(w, v)
+            acc = np.array([0.0, 0.0, -self.g]) - self.kd * s * v + self.km_post * np.cross(w, v)
             y = obs - 0.5 * acc[None] * tc[:, None] ** 2
             c = np.linalg.solve(AtA, A.T @ y)
             v = c[1]
