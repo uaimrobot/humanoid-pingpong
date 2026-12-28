@@ -166,8 +166,9 @@ class RuntimeConfig:
     # running clip kept the strike time it started with (12-23 robot runs: off by a median 43 ms, p90 140 ms at the strike) and a
     # re-plan could only slide the target along the racket velocity. MuJoCo twin of the 15:26 + 16:11 robot runs (model_31000, live
     # pipeline, 105 normal throws): strike-time error left after the last re-plan median / p90 60 / 160 -> 0 / 20 ms; returned 55 ->
-    # 60 (10 steps; 3: 58, 6: 59), with fitted_bounce 66 -> 73 (6) / 72 (10), no falls; small, not significant alone. The policy never
-    # trained with mid-swing skips (only stalls, retime_prob). OFF for the robot until tried there
+    # 60 (10 steps; 3: 58, 6: 59), with fitted_bounce 66 -> 73 (6) / 72 (10), no falls; small, not significant alone. model_31000
+    # trained with neither mid-swing stalls nor skips (retime_prob 0; only the ready hold before the clip). OFF for the robot until
+    # tried there
     retime_max: int = 0
     planner_paddle_e: float = None  # the paddle restitution the planner assumes; None: ball.yaml's
     compute_scale: float = 1.0
