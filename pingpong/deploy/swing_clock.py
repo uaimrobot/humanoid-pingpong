@@ -13,6 +13,12 @@ home, table frame) and the racket target (position, velocity, face normal, table
          re-steps) the station sideways while >= restep_min steps remain; ignored in the last freeze_steps steps. A re-plan at a
          moved plane (station_dx, BallPipeline replane_max) also moves the station forward / back, only while >= restep_min
          steps remain (else it is refused).
+  retime (retime_max > 0; off by default) once the clip runs, a re-plan whose strike step differs from the clip's by at least
+         retime_deadband steps moves the clip's strike ONE step toward it: later = the clip stands still for a step (a one-step
+         hold: the reference and its look-ahead wait, as training's retime_prob stall), sooner = a pending stall is taken back,
+         else the clip skips a frame. At most retime_max steps either way per swing, never in the last freeze_steps steps (the
+         re-plan is refused there anyway), a skip only while more than freeze_steps frames remain. Before, a running clip kept
+         the strike time it had when it started and a re-plan could only slide the target along the racket velocity.
 """
 
 from __future__ import annotations
@@ -23,10 +29,15 @@ WAIT, SWING = 0, 1
 
 
 class SwingClock:
-    def __init__(self, lib, dt=0.02, wait_hold=75, freeze_steps=3, restep_min=0, lat_comfort=0.15, lateral_limits=None):
+    def __init__(self, lib, dt=0.02, wait_hold=75, freeze_steps=3, restep_min=0, lat_comfort=0.15, lateral_limits=None, retime_max=0,
+                 retime_deadband=1):
         """lib: SwingLibrary. lateral_limits: per swing, the largest sideways station step (FastPlanner.fwy); needed only with
-        restep_min > 0."""
+        restep_min > 0. retime_max / retime_deadband: the running clip's strike re-timing (steps; 0 = off)."""
         self.lib, self.dt = lib, dt
+        self.retime_max, self.retime_deadband = int(retime_max), int(retime_deadband)
+        self.started = False  # the clip has begun to run (a hold from now on is a re-timing stall, not the ready hold)
+        self.retimed = 0  # steps the strike has been moved this swing (+ later, - sooner)
+        self.n_retime = 0  # re-timing moves this swing
         self.wait_hold, self.freeze_steps = int(wait_hold), int(freeze_steps)
         self.restep_min, self.lat_comfort = int(restep_min), float(lat_comfort)
         self.fwy = lateral_limits
@@ -45,12 +56,13 @@ class SwingClock:
 
     @property
     def holding(self):
-        """In a swing and still in its ready hold (a full re-plan may still replace the swing)."""
-        return self.mode == SWING and self.hold > 0
+        """In a swing and still in its ready hold (a full re-plan may still replace the swing). A re-timing stall is not."""
+        return self.mode == SWING and self.hold > 0 and not self.started
 
     def set_wait(self):
         c = self.clip
         self.mode, self.t, self.hold = WAIT, self.lib.seg_start[c], self.wait_hold
+        self.started, self.retimed, self.n_retime = False, 0, 0
         self.station = np.zeros(2)
         self.tp, self.tv, self.tn = self.lib.strike_pos[c].copy(), self.lib.strike_vel[c].copy(), self.lib.strike_normal[c].copy()
 
@@ -65,6 +77,7 @@ class SwingClock:
                 self.hold -= 1
             else:
                 self.t += 1
+                self.started = True
             if self.t >= self.lib.seg_end[self.clip]:
                 self.set_wait()
         if self.mode == WAIT:
@@ -82,6 +95,7 @@ class SwingClock:
         self.mode, self.clip, self.hold = SWING, c, max(h, 0)
         self.station = np.asarray(step, float).copy()
         self.t = lib.seg_start[c] if h >= 0 else max(strike - (Krem - 1), lib.seg_start[c])
+        self.started, self.retimed, self.n_retime = h < 0, 0, 0  # a late plan starts the clip part-way: it runs already
         self.tp = plan["p_face"] + plan["v_racket"] * (K * dt - plan["t_strike"])
         self.tv = np.asarray(plan["v_racket"], float)
         self.tn = np.asarray(plan["normal"], float)
@@ -99,8 +113,27 @@ class SwingClock:
             self.station = np.array([self.station[0] + float(station_dx), self.station[1]])
         tj = float(rp["t_strike"])
         Kj = int(np.round(tj / self.dt))
-        if self.hold > 0:
+        if self.hold > 0 and not self.started:
             self.hold = max(Kj - k_now - 1 - frames, 0)
+        elif self.retime_max > 0 and (self.started or self.hold == 0):
+            d = Kj - (k_now + 1 + self.hold + frames)  # steps the re-plan's strike is later (+) than the clip's
+            if d >= self.retime_deadband and self.retimed < self.retime_max:
+                self.hold += 1  # the clip stands still one step
+                self.started = True
+                self.retimed += 1
+                self.n_retime += 1
+            elif d <= -self.retime_deadband and self.retimed > -self.retime_max:
+                if self.hold > 0:  # a stall still pending: take it back
+                    self.hold -= 1
+                elif frames > self.freeze_steps:
+                    self.t += 1  # skip a frame
+                    self.started = True
+                else:
+                    d = 0
+                if d:
+                    self.retimed -= 1
+                    self.n_retime += 1
+            frames = self.strike_step() - self.t
         if self.restep_min > 0 and self.hold + frames >= self.restep_min:
             off = rp["p_face"][1] - self.lib.strike_pos[self.clip][1]
             lim = self.fwy[self.clip]

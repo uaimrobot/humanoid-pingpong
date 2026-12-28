@@ -160,6 +160,15 @@ class RuntimeConfig:
     # sensing): standard / mixed-spin / heavy-spin balls 93 / 81 / 70 -> 81 / 70 / 58 %. Setting the spin to 0 after the bounce
     # instead was worse in both (the paddle hit planned for a ball without spin). OFF for the robot until tried there
     fitted_bounce: bool = False
+    # the running swing's strike time follows the re-plans (added 2026-12-28; 0 = off = as before): once the clip runs, each applied
+    # re-plan whose strike step differs from the clip's moves the clip's strike ONE step toward it (a one-step stall of the reference,
+    # or taking one back / skipping a frame), at most this many steps either way per swing (swing_clock.py, "retime"). Before, a
+    # running clip kept the strike time it started with (12-23 robot runs: off by a median 43 ms, p90 140 ms at the strike) and a
+    # re-plan could only slide the target along the racket velocity. MuJoCo twin of the 15:26 + 16:11 robot runs (model_31000, live
+    # pipeline, 105 normal throws): strike-time error left after the last re-plan median / p90 60 / 160 -> 0 / 20 ms; returned 55 ->
+    # 60 (10 steps; 3: 58, 6: 59), with fitted_bounce 66 -> 73 (6) / 72 (10), no falls; small, not significant alone. The policy never
+    # trained with mid-swing skips (only stalls, retime_prob). OFF for the robot until tried there
+    retime_max: int = 0
     planner_paddle_e: float = None  # the paddle restitution the planner assumes; None: ball.yaml's
     compute_scale: float = 1.0
     threaded: bool = False  # run the estimator + planner jobs on a worker thread (the robot); False: in the caller's thread, their
@@ -282,8 +291,11 @@ class PingPongRuntime:
         self.history = bp.run_history(checkpoint)
         self.with_normal = layout(self.actor.obs_dim, self.lookahead, len(self.lib.joint_names), self.lookahead_terms, self.history)
         self.obs_hist = ObsHistory(*self.history, with_normal=self.with_normal)
+        if int(c.retime_max) != c.retime_max or c.retime_max < 0:
+            raise ValueError(f"retime_max {c.retime_max!r}: a whole number of steps >= 0 (0 = off)")
         self.swing = SwingClock(self.lib, c.dt, wait_hold=c.wait_hold, freeze_steps=c.freeze_steps,
-                                restep_min=bp.restep_steps(cmd, c.restep), lat_comfort=c.lat_comfort, lateral_limits=self.planner.fwy)
+                                restep_min=bp.restep_steps(cmd, c.restep), lat_comfort=c.lat_comfort, lateral_limits=self.planner.fwy,
+                                retime_max=int(c.retime_max))
         if c.script_plans and c.manual_port:
             raise ValueError("script_plans and manual_port: one or the other")
         if c.script_plans:

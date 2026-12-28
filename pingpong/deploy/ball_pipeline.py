@@ -268,6 +268,9 @@ class BallPipeline:
                                          **({"w_ball": L(pl["w_ball"])} if "w_ball" in pl else {}), p_face=L(pl["p_face"]),
                                          v_racket=L(pl["v_racket"]), normal=L(pl["normal"]), step=None if step is None else L(step),
                                          hold=int(self.clock.hold), clip_t=int(self.clock.t), tp=L(self.clock.tp),
+                                         # 2026-12-28: RuntimeConfig.retime_max on: steps the clock has moved this swing's strike
+                                         # so far (+ later, - sooner), after this plan
+                                         **({"retimed": int(self.clock.retimed)} if getattr(self.clock, "retime_max", 0) else {}),
                                          land=L(pl["land"][:2]) if "land" in pl else None,  # the goal the planner aimed at
                                          **({"late": True} if pl.get("late_goal") else {}),  # 2026-12-08: aim_late re-decided `land`
                                          # 2026-12-12: the planned flight time and ball velocity off the racket; a speed request's
