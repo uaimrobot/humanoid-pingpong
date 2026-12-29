@@ -150,6 +150,19 @@ class RuntimeConfig:
     # 77.2, both 81.6 (every seed 81-83 vs 73-79); robot-table contact 2.5 -> 4.4 % (the paddle); standard balls 91.1 -> 91.4 %.
     # OFF for the robot until tried there
     skip_swings: tuple = ()
+    # stroke types the planner tries only when no other type gives a plan (added 2026-12-29; () = off): stroke type names (e.g.
+    # "forehand": every tempo of it) of the checkpoint's swing library, after the run's own fallback types (its training.yaml
+    # planner_options). Unlike skip_swings, those swings stay for the balls no other type can play. Only the choice changes: re-plans
+    # keep the swing already chosen. A swing name (name its type), an unknown name, a type with no swing left to choose, or a list that
+    # leaves no type to try first is refused. Why: in the 12-23 robot runs model_31000's forehand broke down when the real plans moved
+    # (MuJoCo twin of the 15:26 + 16:11 runs: 49 % of its 35 balls returned vs 92 % with steady plans), while fix8 played such balls
+    # with yt_fh_high. MuJoCo twin (live pipeline, 105 normal throws, model_31000 + its aim corrections), last resort [forehand,
+    # fh_push_p5, fh_push_p9, fh_drive_p35]: returned 55 -> 66 (+17 / -6; skip_swings [block_fh, fh_drive_p35]: 59); with
+    # fitted_bounce + retime_max 6: 73 -> 76 (fix8 79). RoboJuDo MuJoCo (lab-like sensing, the 16:11 real throw paths, 258 balls,
+    # fitted_bounce + retime_max 6): 67.8 -> 72.5 %, paddle-table contact 3.9 -> 3.1 %; standard balls 79.2 -> 76.8 % (re-running the
+    # same setting moves these 2-3 points). Without fh_drive_p35 in the list those balls went to fh_drive_p35: 65.5 %, table contact
+    # 7.8 %. OFF for the robot until tried there
+    last_resort_swings: tuple = ()
     # the incoming ball's bounce on our half fitted to the real balls (added 2026-12-27; False = off = BallSim's bounce, as before):
     # the table's restitution 0.945 -> 0.92 and friction 0.25 -> 0.15, and no effect of the spin on the flight after that bounce, the
     # spin itself kept for the paddle hit (fast_planner.FITTED_BOUNCE; the return's flight unchanged). Why: in the 12-23 robot runs
@@ -235,6 +248,26 @@ def skip_swing_names(motion_file, names):
     return tuple(dict.fromkeys(out))
 
 
+def last_resort_type_names(motion_file, names):
+    """The stroke types RuntimeConfig.last_resort_swings names: each a stroke type of the library at motion_file (the planner orders
+    stroke types, not single swings). A swing name or an unknown name raises."""
+    lib = np.load(motion_file)
+    swings = [str(x) for x in lib["seg_names"]]
+    types = [str(x) for x in lib["type_names"]] if "type_names" in lib.files else list(swings)
+    seg_type = lib["seg_type"].astype(int) if "seg_type" in lib.files else np.arange(len(swings))
+    out = []
+    for nm in names:
+        nm = str(nm)
+        if nm in types:
+            out.append(nm)
+        elif nm in swings:
+            raise ValueError(f"last_resort_swings: {nm!r} is a swing; name its stroke type {types[seg_type[swings.index(nm)]]!r} "
+                             "(the planner orders stroke types, not single swings)")
+        else:
+            raise ValueError(f"last_resort_swings: {nm!r} is not a stroke type {types} of {motion_file}")
+    return tuple(dict.fromkeys(out))
+
+
 class PingPongRuntime:
     def __init__(self, checkpoint, frame=None, cfg=None, clock=time.perf_counter, actor_path=None, seed=0):
         """checkpoint: a training checkpoint (<run>/model_N.pt; its run's params/training.yaml sets the planner and the swing
@@ -256,13 +289,25 @@ class PingPongRuntime:
                                      "aim_late_s5L_31000_wh_250.json; inner: aim_mlp_s5L_31000.json + aim_late_s5L_31000_250.json)")
         self.lib = SwingLibrary(paths.resolve(cmd["motion_file"]))
         self.skipped = skip_swing_names(paths.resolve(cmd["motion_file"]), c.skip_swings) if c.skip_swings else ()
+        self.last_resort = last_resort_type_names(paths.resolve(cmd["motion_file"]), c.last_resort_swings) if c.last_resort_swings else ()
+        # after the run's own fallback types (None: those alone, as before)
+        last_types = tuple(dict.fromkeys([*opts.get("fallback_types", []), *self.last_resort])) if self.last_resort else None
         self.planner = bp.make_planner(cmd, opts, net_margin=c.net_margin, lat_comfort=c.lat_comfort, avoid_late=c.avoid_late,
                                        late_types=tuple(c.late_types), paddle_e=c.planner_paddle_e, inside_step_pref=c.inside_step_pref,
                                        inside_step_fwd_max=c.inside_step_fwd_max, aim_correction=c.aim_correction, aim_late=c.aim_late,
-                                       exclude_swings=self.skipped, fitted_bounce=c.fitted_bounce)
+                                       exclude_swings=self.skipped, fitted_bounce=c.fitted_bounce, last_types=last_types)
         if self.skipped and bool(self.planner.excl.all()):
             raise ValueError(f"skip_swings {list(c.skip_swings)} leaves the planner no swing to choose (the run itself excludes "
                              f"{[n for n, x in zip(self.planner.names, self.planner.excl) if x and n not in self.skipped]})")
+        if self.last_resort:
+            pl = self.planner
+            open_types = {str(pl.type_names[int(k)]) for k, x in zip(pl.seg_type, pl.excl) if not x}
+            gone = [t for t in self.last_resort if t not in open_types]
+            if gone:
+                raise ValueError(f"last_resort_swings: {gone} have no swing left to choose (skipped, or excluded by the run itself)")
+            if not open_types - set(last_types):
+                raise ValueError(f"last_resort_swings {list(c.last_resort_swings)} leaves the planner no stroke type to try first "
+                                 f"(the run's own fallback types: {list(opts.get('fallback_types', []))})")
         if AIM_RANGES[c.aim_range] is not None:
             self.planner.cfg.land_frac_range, self.planner.cfg.land_y_range = AIM_RANGES[c.aim_range]
         self.aim_plan = None
