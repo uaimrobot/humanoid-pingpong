@@ -14,7 +14,13 @@ Rules (thresholds are the simulator's launch statistics: balls leave at x 3.35-3
   * every marker beyond `start_x` inside the play volume starts a candidate path (up to `max_paths`); a path that stops moving
     (a stand, a table marker) or loses its marker is dropped; one becomes a shot after `confirm` samples whose mean x velocity is
     below -`min_speed` (a ball coming at the robot) along a straight line (every sample within `line_tol` of the fit), starting at
-    its first sample.
+    its first sample. A path that fails this loses its oldest sample and keeps at most its newest `confirm` + 1 (the cap since
+    2026-12-29: before, it lost only the oldest one while it gained one per frame, so it never got short again): a path that grew
+    while the ball moved slowly in the thrower's hand stayed 7-12 samples long, the hand's arc and gravity bent those samples 10-20 mm
+    off a line until its first one was past `start_x`, and the shot never started - 16 of the 118 throws of the 2026-12-29 lab
+    recordings were never told to the robot. All lab recordings 2026-12-21..29 replayed (463 throws): told 435 -> 461, ~65 ms earlier
+    (median 467 -> 533 ms before the bounce, 10th percentile 267 -> 408 ms), starts that were no throw 108 -> 118 (a ball moving in
+    the thrower's hand; the robot swung at none of those on 2026-12-29). A cap of `confirm` - 1 told as many but made 149 of those.
   * the tracked ball is the marker nearest the position extrapolated at the last velocity, within `gate` m + `gate_speed` x speed
     x dt; other markers (reflections, a hand, the table markers if left on) are ignored while a ball is tracked.
     Two guesses of where it is, and a marker counts when it is inside either one's gate (nearest relative to the gate wins):
@@ -217,8 +223,10 @@ class ShotDetector:
             step_vx = np.diff(X[:, 0]) / np.maximum(np.diff(ts), 1e-6)
             if off_line.any() or np.median(step_vx) > -self.median_frac * self.min_speed:
                 # not one straight, steady flight toward the robot: a stray marker that jumped onto a static one looks like a fast
-                # start (its one big step) but its other steps are ~0 - forget the oldest sample
-                path["pts"], path["weak"] = pts[1:], path["weak"][1:]
+                # start (its one big step) but its other steps are ~0; a ball that left the thrower's hand bends away from the
+                # line its slow samples in the hand made - forget the oldest sample, and keep at most confirm + 1 (see the rules)
+                keep = min(len(pts) - 1, self.confirm + 1)
+                path["pts"], path["weak"] = pts[-keep:], path["weak"][-keep:]
                 continue
             if pts[0][1][0] > self.start_x and v[0] < -self.min_speed and (~wk).sum() >= min(self.min_strong, len(wk)):
                 self.shot, self.track, self.t_origin, self.last_seen = True, list(pts), pts[0][0], t
