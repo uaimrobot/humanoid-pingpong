@@ -19,6 +19,11 @@ home, table frame) and the racket target (position, velocity, face normal, table
          else the clip skips a frame. At most retime_max steps either way per swing, never in the last freeze_steps steps (the
          re-plan is refused there anyway), a skip only while more than freeze_steps frames remain. Before, a running clip kept
          the strike time it had when it started and a re-plan could only slide the target along the racket velocity.
+  lead   (strike_lead > 0 s; 0 by default) the clip's strike comes this much BEFORE the plan's: every strike time above is the
+         plan's t_strike - strike_lead, the racket target stays the plan's point. For an arm that runs late (2026-12-29: the real
+         robot_1's paddle reached its planned point ~30 ms after the plan's strike time, MuJoCo's ~5 ms) so that the real paddle
+         gets there with the ball; in a simulator, whose arm is on time, it makes the swing early. The planner must use the same
+         lead (FastPlanner strike_lead) so that it judges a swing on time as this clock will run it.
 """
 
 from __future__ import annotations
@@ -30,11 +35,13 @@ WAIT, SWING = 0, 1
 
 class SwingClock:
     def __init__(self, lib, dt=0.02, wait_hold=75, freeze_steps=3, restep_min=0, lat_comfort=0.15, lateral_limits=None, retime_max=0,
-                 retime_deadband=1):
+                 retime_deadband=1, strike_lead=0.0):
         """lib: SwingLibrary. lateral_limits: per swing, the largest sideways station step (FastPlanner.fwy); needed only with
-        restep_min > 0. retime_max / retime_deadband: the running clip's strike re-timing (steps; 0 = off)."""
+        restep_min > 0. retime_max / retime_deadband: the running clip's strike re-timing (steps; 0 = off). strike_lead: s the
+        clip's strike comes before the plan's (0 = off; see "lead" above)."""
         self.lib, self.dt = lib, dt
         self.retime_max, self.retime_deadband = int(retime_max), int(retime_deadband)
+        self.strike_lead = float(strike_lead)
         self.started = False  # the clip has begun to run (a hold from now on is a re-timing stall, not the ready hold)
         self.retimed = 0  # steps the strike has been moved this swing (+ later, - sooner)
         self.n_retime = 0  # re-timing moves this swing
@@ -89,14 +96,15 @@ class SwingClock:
         (negative: late)."""
         lib, dt = self.lib, self.dt
         c = int(plan["swing"])
-        K = int(np.round(plan["t_strike"] / dt))
+        ts = plan["t_strike"] - self.strike_lead  # the clip's strike time (the lead: before the plan's)
+        K = int(np.round(ts / dt))
         h, Krem = K - k_now - 1 - int(lib.strike_idx[c]), K - k_now
         strike = lib.seg_start[c] + lib.strike_idx[c]
         self.mode, self.clip, self.hold = SWING, c, max(h, 0)
         self.station = np.asarray(step, float).copy()
         self.t = lib.seg_start[c] if h >= 0 else max(strike - (Krem - 1), lib.seg_start[c])
         self.started, self.retimed, self.n_retime = h < 0, 0, 0  # a late plan starts the clip part-way: it runs already
-        self.tp = plan["p_face"] + plan["v_racket"] * (K * dt - plan["t_strike"])
+        self.tp = plan["p_face"] + plan["v_racket"] * (K * dt - ts)
         self.tv = np.asarray(plan["v_racket"], float)
         self.tn = np.asarray(plan["normal"], float)
         return h
@@ -111,7 +119,7 @@ class SwingClock:
             if not (self.restep_min > 0 and self.hold + frames >= self.restep_min):
                 return False
             self.station = np.array([self.station[0] + float(station_dx), self.station[1]])
-        tj = float(rp["t_strike"])
+        tj = float(rp["t_strike"]) - self.strike_lead  # the clip's strike time for this re-plan (the lead: before the plan's)
         Kj = int(np.round(tj / self.dt))
         if self.hold > 0 and not self.started:
             self.hold = max(Kj - k_now - 1 - frames, 0)

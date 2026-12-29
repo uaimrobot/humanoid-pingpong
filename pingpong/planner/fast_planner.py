@@ -613,7 +613,10 @@ class FastPlanner:
                  last_types=(), late_types=(), avoid_late=False, box_margin=0.0, nearest_type_only=False, fw_fast=None, fast_tempo=1.0,
                  min_strike_z=0.0, inside_step_pref=0.0, inside_step_fwd_max=None, fwd_step_pref=None, table_clear_pref=None,
                  table_clear_fwd_max=None, aim_correction=None, aim_grid=None, contact_correction=None, aim_late=None,
-                 fitted_bounce=False):
+                 fitted_bounce=False, strike_lead=0.0):
+        # strike_lead (2026-12-29, off = 0.0): s the swing's strike will come before the ball's (SwingClock strike_lead, the same
+        # value): whether a swing can start on time (the tempo / stroke type choice, _plan_ok, derive) is judged at the plan's
+        # t_strike - strike_lead; where the ball is met is not changed. Off: the plans to the bit as before
         # fitted_bounce (2026-12-27, off = False): the incoming ball's bounce on our half as FITTED_BOUNCE (the 12-23 robot runs' real
         # balls): the table's restitution / friction (C[11], C[12]) and no effect of the spin on the flight after that bounce (C[16]),
         # the spin itself kept for the paddle hit. The estimator (self.C) and every prediction of the incoming ball follow; the
@@ -692,6 +695,7 @@ class FastPlanner:
         self.C = np.array([b.k_drag, b.k_magnus, b.gravity, b.radius, b.mass, BallSim.INERTIA_FACTOR * b.mass * b.radius ** 2,
                            T.center_x, T.center_y, T.height, T.length, T.width, T.restitution, T.friction,
                            b.radius + T.net_half_thickness, T.height + T.net_height - 2 * T.cord_radius, T.net_overhang, 1.0])
+        self.strike_lead = float(strike_lead)
         self.fitted_bounce = bool(fitted_bounce)
         if self.fitted_bounce:
             self.C[11], self.C[12] = FITTED_BOUNCE["restitution"], FITTED_BOUNCE["friction"]
@@ -1137,7 +1141,7 @@ class FastPlanner:
             d0, best = dists[i], np.inf
             for j, k in enumerate(types):
                 on = any(allowed[s] and self.seg_type[s] == k and hits[s][0]
-                         and hits[s][1] - wait >= self.lead[s] + self.cfg.policy_dt - 1e-6 for s in range(S))
+                         and hits[s][1] - self.strike_lead - wait >= self.lead[s] + self.cfg.policy_dt - 1e-6 for s in range(S))
                 if on and dists[j] <= d0 + self.cfg.on_time_slack + 1e-9:
                     cands.append(j)
                     if dists[j] < best:
@@ -1151,7 +1155,7 @@ class FastPlanner:
         for s in range(S):
             if not allowed[s] or self.seg_type[s] != typ:
                 continue
-            fits = hits[s][0] and hits[s][1] - wait >= self.lead[s] + self.cfg.policy_dt - 1e-6
+            fits = hits[s][0] and hits[s][1] - self.strike_lead - wait >= self.lead[s] + self.cfg.policy_dt - 1e-6
             if fits and self.tempo[s] < best_tempo:
                 swing, best_tempo = s, self.tempo[s]
             if hits[s][0] and self.tempo[s] > fast_tempo:
@@ -1182,7 +1186,7 @@ class FastPlanner:
             k = types[j]
             s_k, t_k = -1, np.inf
             for s in range(S):
-                if allowed[s] and self.seg_type[s] == k and hits[s][0] and hits[s][1] - wait >= self.lead[s] + self.cfg.policy_dt - 1e-6 \
+                if allowed[s] and self.seg_type[s] == k and hits[s][0] and hits[s][1] - self.strike_lead - wait >= self.lead[s] + self.cfg.policy_dt - 1e-6 \
                         and self.tempo[s] < t_k:
                     s_k, t_k = s, self.tempo[s]
             if s_k < 0:
@@ -1348,7 +1352,7 @@ class FastPlanner:
         if ok_k and clear_min > 0:
             ok_k = self.blade_clearance(pk["p_face"], pk["normal"]) >= clear_min - 1e-9
         if not allow_late:
-            K = round(pk["t_strike"] / dt) if np.isfinite(pk["t_strike"]) else 0
+            K = round((pk["t_strike"] - self.strike_lead) / dt) if np.isfinite(pk["t_strike"]) else 0
             ok_k = ok_k and not (K - k_av - 1 - self.strike_idx[pk["swing"]] < 0)
         return ok_k
 
@@ -1387,10 +1391,11 @@ class FastPlanner:
         return best
 
     def derive(self, plan, step, k_av, dt):
-        """In the reach box at its step; steps from the launch to the strike; the ready hold once the plan is there."""
+        """In the reach box at its step; steps from the launch to the (clip's: strike_lead before the plan's) strike; the ready hold
+        once the plan is there."""
         d = plan["p_face"] - self.pos[plan["swing"]] - np.array([step[0], step[1], 0.0])
         reach = bool(plan["valid"] and abs(d[1]) <= self.lat and self.lo <= d[2] <= self.hi and plan["p_face"][2] >= self.zmin)
-        K = int(np.round(plan["t_strike"] / dt)) if np.isfinite(plan["t_strike"]) else 0
+        K = int(np.round((plan["t_strike"] - self.strike_lead) / dt)) if np.isfinite(plan["t_strike"]) else 0
         return reach, K, K - k_av - 1 - int(self.strike_idx[plan["swing"]])
 
     def plan_fixed(self, p, v, w, t0, plane_x, swing, goal, ft_pref, prior_bounces=0, late=None):

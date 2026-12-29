@@ -183,6 +183,19 @@ class RuntimeConfig:
     # trained with neither mid-swing stalls nor skips (retime_prob 0; only the ready hold before the clip). OFF for the robot until
     # tried there
     retime_max: int = 0
+    # the swing's strike comes this many SECONDS before the plan's (added 2026-12-29; 0 = off = as before): the swing clock runs the
+    # clip so that its strike frame falls swing_lead before the plan's strike time, at the plan's own racket target, and the planner
+    # judges whether a swing starts on time with the same lead (SwingClock / FastPlanner strike_lead). Why: in the 2026-12-29 robot_1
+    # runs the joints put the paddle 140 mm (median) off its planned point at the plan's strike time, 30 ms late along the swing (fix8
+    # with the F settings: 22 ms), against 62-71 mm and 3-6 ms in RoboJuDo MuJoCo with the same settings on the same throws; 26 of
+    # the 29 misses were the paddle's placement, not the ball's prediction (3-4 cm). It can fix the late part only, not the sideways
+    # part (99 mm). RoboJuDo MuJoCo, F settings, lab sensing (3 x 128 standard balls / the 23 real throws x 3 seeds): the paddle comes
+    # about the lead earlier (-1 -> -21 ms); with the sim's on-time arm returns 70.6 -> 70.8 % / 75.8 -> 68.2 % (+2 -7, not
+    # significant); with every target sent 40 ms late (paddle +11 / +28 ms late, returns 48.0 / 48.4 %) a 20 ms lead gave 51.3 /
+    # 56.1 % (ball for ball +33 -24 / +11 -5, p 0.29 / 0.21) and 40 ms overshot (-27 / -10 ms; 50.6 / 40.9 %). 20 ms = one policy
+    # step is the clean value (others round the strike to the step grid and slide the target for the rest). 0 .. 0.1 s. OFF for the
+    # robot until tried there
+    swing_lead: float = 0.0
     planner_paddle_e: float = None  # the paddle restitution the planner assumes; None: ball.yaml's
     compute_scale: float = 1.0
     threaded: bool = False  # run the estimator + planner jobs on a worker thread (the robot); False: in the caller's thread, their
@@ -292,10 +305,14 @@ class PingPongRuntime:
         self.last_resort = last_resort_type_names(paths.resolve(cmd["motion_file"]), c.last_resort_swings) if c.last_resort_swings else ()
         # after the run's own fallback types (None: those alone, as before)
         last_types = tuple(dict.fromkeys([*opts.get("fallback_types", []), *self.last_resort])) if self.last_resort else None
+        lead = float(c.swing_lead)
+        if not 0.0 <= lead <= 0.1:
+            raise ValueError(f"swing_lead {c.swing_lead!r}: seconds from 0 to 0.1 (0 = off; 0.02 = one policy step)")
         self.planner = bp.make_planner(cmd, opts, net_margin=c.net_margin, lat_comfort=c.lat_comfort, avoid_late=c.avoid_late,
                                        late_types=tuple(c.late_types), paddle_e=c.planner_paddle_e, inside_step_pref=c.inside_step_pref,
                                        inside_step_fwd_max=c.inside_step_fwd_max, aim_correction=c.aim_correction, aim_late=c.aim_late,
-                                       exclude_swings=self.skipped, fitted_bounce=c.fitted_bounce, last_types=last_types)
+                                       exclude_swings=self.skipped, fitted_bounce=c.fitted_bounce, last_types=last_types,
+                                       strike_lead=lead)
         if self.skipped and bool(self.planner.excl.all()):
             raise ValueError(f"skip_swings {list(c.skip_swings)} leaves the planner no swing to choose (the run itself excludes "
                              f"{[n for n, x in zip(self.planner.names, self.planner.excl) if x and n not in self.skipped]})")
@@ -341,7 +358,7 @@ class PingPongRuntime:
             raise ValueError(f"retime_max {c.retime_max!r}: a whole number of steps >= 0 (0 = off)")
         self.swing = SwingClock(self.lib, c.dt, wait_hold=c.wait_hold, freeze_steps=c.freeze_steps,
                                 restep_min=bp.restep_steps(cmd, c.restep), lat_comfort=c.lat_comfort, lateral_limits=self.planner.fwy,
-                                retime_max=int(c.retime_max))
+                                retime_max=int(c.retime_max), strike_lead=lead)
         if c.script_plans and c.manual_port:
             raise ValueError("script_plans and manual_port: one or the other")
         if c.script_plans:
